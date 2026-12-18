@@ -531,4 +531,33 @@ test('Review hardening: parameter spoofing, Groq score order, explicit sort, sec
 
   // 6. Path guard blocks traversal outside cwd
   assert.equal(subagent.isSafePath('../outside.json'), false);
+
+  // 7. CLI requireValue rejects option tokens as values unless passed via --flag=val or --
+  assert.throws(() => subagent.parseArgs(['--task', '--json']), /Missing value for CLI option --task/);
+  const eqParsed = subagent.parseArgs(['--prompt=--json']);
+  assert.equal(eqParsed.prompt, '--json');
+  const sepParsed = subagent.parseArgs(['--task', 'ask', '--', '--flag-like-prompt']);
+  assert.equal(sepParsed.prompt, '--flag-like-prompt');
+
+  // 8. Timeout range validation rejects <1 or >2147483647 instead of clamping silently
+  await assert.rejects(() => subagent.fetchWithTimeout('https://example.test', {}, 0), RangeError);
+  await assert.rejects(() => subagent.fetchWithTimeout('https://example.test', {}, 2147483648), RangeError);
+
+  // 9. Explicit --refresh-models fails closed when cache directory cannot be written
+  const blockerFile = path.join(os.tmpdir(), `subagent-cache-blocker-${Date.now()}.txt`);
+  fs.writeFileSync(blockerFile, 'not-a-directory', 'utf8');
+  try {
+    await assert.rejects(
+      () => subagent.getOpenRouterFreeModels(true, {
+        env: { SUBAGENT_CACHE_DIR: blockerFile },
+        strictCacheWrite: true,
+        fetchImpl: async () => makeFakeResponse({
+          body: { data: [{ id: 'a/b:free', pricing: { prompt: '0', completion: '0' }, architecture: { input_modalities: ['text'], output_modalities: ['text'] } }] }
+        })
+      }),
+      /Failed to write OpenRouter cache/
+    );
+  } finally {
+    fs.rmSync(blockerFile, { force: true });
+  }
 });

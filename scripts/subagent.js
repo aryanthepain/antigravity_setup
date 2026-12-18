@@ -263,12 +263,14 @@ function readSafeFile(filePath) {
   return null;
 }
 
-function resolveEnvInt(val, fallback, min = 0) {
+function resolveEnvInt(val, fallback, min = 0, max = Infinity) {
   if (val === undefined || val === null || val === '') return fallback;
   const n = Number(val);
-  if (!Number.isFinite(n) || n < min) return fallback;
+  if (!Number.isFinite(n) || n < min || n > max) return fallback;
   return Math.floor(n);
 }
+
+const MAX_TIMEOUT_MS = 2147483647;
 
 function getRuntimeConfig(params = {}, options = {}, env = process.env) {
   const pickNum = (...vals) => {
@@ -290,11 +292,14 @@ function getRuntimeConfig(params = {}, options = {}, env = process.env) {
       : resolveEnvInt(env.SUBAGENT_CACHE_TTL_SECONDS, DEFAULT_CACHE_TTL_MS / 1000, 0) * 1000);
 
   const explicitTimeout = pickNum(options.timeoutMs, params.timeoutMs);
+  if (explicitTimeout !== undefined && (!Number.isInteger(explicitTimeout) || explicitTimeout < 1 || explicitTimeout > MAX_TIMEOUT_MS)) {
+    throw new RangeError(`Invalid timeoutMs '${explicitTimeout}': must be an integer between 1 and ${MAX_TIMEOUT_MS}`);
+  }
   const timeouts = {
-    discoveryMs: explicitTimeout || resolveEnvInt(env.SUBAGENT_DISCOVERY_TIMEOUT_MS, DEFAULT_TIMEOUTS.discoveryMs, 100),
-    routerMs: explicitTimeout || resolveEnvInt(env.SUBAGENT_ROUTER_TIMEOUT_MS, DEFAULT_TIMEOUTS.routerMs, 100),
-    completionMs: explicitTimeout || resolveEnvInt(env.SUBAGENT_COMPLETION_TIMEOUT_MS, DEFAULT_TIMEOUTS.completionMs, 100),
-    metricsMs: explicitTimeout || resolveEnvInt(env.SUBAGENT_METRICS_TIMEOUT_MS, DEFAULT_TIMEOUTS.metricsMs, 100)
+    discoveryMs: explicitTimeout ?? resolveEnvInt(env.SUBAGENT_DISCOVERY_TIMEOUT_MS, DEFAULT_TIMEOUTS.discoveryMs, 1, MAX_TIMEOUT_MS),
+    routerMs: explicitTimeout ?? resolveEnvInt(env.SUBAGENT_ROUTER_TIMEOUT_MS, DEFAULT_TIMEOUTS.routerMs, 1, MAX_TIMEOUT_MS),
+    completionMs: explicitTimeout ?? resolveEnvInt(env.SUBAGENT_COMPLETION_TIMEOUT_MS, DEFAULT_TIMEOUTS.completionMs, 1, MAX_TIMEOUT_MS),
+    metricsMs: explicitTimeout ?? resolveEnvInt(env.SUBAGENT_METRICS_TIMEOUT_MS, DEFAULT_TIMEOUTS.metricsMs, 1, MAX_TIMEOUT_MS)
   };
 
   const retry = {
@@ -347,11 +352,27 @@ function parseArgs(argv = process.argv.slice(2)) {
     includeMeta: false
   };
 
-  const requireValue = (flag, idx) => {
+  const KNOWN_OPTIONS = new Set([
+    '--help', '-h', '--task', '-t', '--query', '-q', '--prompt', '-p',
+    '--files', '--file', '-f', '--diff', '-d', '--tier', '--model', '-m',
+    '--provider', '--max-tokens', '--min-quality', '--quality-threshold',
+    '--timeout', '--max-retries', '--cache-ttl', '--cache-ttl-ms',
+    '--approval-ref', '--approve-model', '--deny-approval', '--non-interactive',
+    '--include-meta', '--json', '--sort', '-s', '--router', '-r',
+    '--mode', '--confirm', '--tool', '--tool-args', '--list-models', '-l',
+    '--refresh-models', '--usage', '-u', '--metrics'
+  ]);
+
+  const requireValue = (flag, idx, inlineVal) => {
+    if (inlineVal !== undefined) return { val: inlineVal, consumed: false };
     if (idx + 1 >= argv.length) {
       throw new Error(`Missing value for CLI option ${flag}`);
     }
-    return argv[idx + 1];
+    const next = argv[idx + 1];
+    if (KNOWN_OPTIONS.has(next)) {
+      throw new Error(`Missing value for CLI option ${flag} (unexpected flag '${next}')`);
+    }
+    return { val: next, consumed: true };
   };
 
   const parseNonNegativeInt = (flag, raw) => {
@@ -362,64 +383,77 @@ function parseArgs(argv = process.argv.slice(2)) {
     return num;
   };
 
+  let endOfOptions = false;
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
+    const rawArg = argv[i];
+    if (!endOfOptions && rawArg === '--') {
+      endOfOptions = true;
+      continue;
+    }
+    if (endOfOptions) {
+      if (!params.prompt) params.prompt = rawArg;
+      continue;
+    }
+
+    const eqIdx = rawArg.startsWith('--') ? rawArg.indexOf('=') : -1;
+    const arg = eqIdx > -1 ? rawArg.slice(0, eqIdx) : rawArg;
+    const inlineVal = eqIdx > -1 ? rawArg.slice(eqIdx + 1) : undefined;
+    const takeVal = (flag) => {
+      const r = requireValue(flag, i, inlineVal);
+      if (r.consumed) i++;
+      return r.val;
+    };
+
     if (arg === '--help' || arg === '-h') params.help = true;
-    else if (arg === '--task' || arg === '-t') { params.task = requireValue(arg, i); i++; }
-    else if (arg === '--query' || arg === '-q') { params.query = requireValue(arg, i); i++; }
-    else if (arg === '--prompt' || arg === '-p') { params.prompt = requireValue(arg, i); i++; }
-    else if (arg === '--files') { params.files = (requireValue(arg, i) || '').split(',').map(s => s.trim()).filter(Boolean); i++; }
-    else if (arg === '--file' || arg === '-f') { params.file = requireValue(arg, i); i++; }
+    else if (arg === '--task' || arg === '-t') params.task = takeVal(arg);
+    else if (arg === '--query' || arg === '-q') params.query = takeVal(arg);
+    else if (arg === '--prompt' || arg === '-p') params.prompt = takeVal(arg);
+    else if (arg === '--files') params.files = (takeVal(arg) || '').split(',').map(s => s.trim()).filter(Boolean);
+    else if (arg === '--file' || arg === '-f') params.file = takeVal(arg);
     else if (arg === '--diff' || arg === '-d') params.diff = true;
-    else if (arg === '--tier') { params.tier = requireValue(arg, i); i++; }
-    else if (arg === '--model' || arg === '-m') { params.model = requireValue(arg, i); i++; }
-    else if (arg === '--provider') { params.provider = requireValue(arg, i); i++; }
+    else if (arg === '--tier') params.tier = takeVal(arg);
+    else if (arg === '--model' || arg === '-m') params.model = takeVal(arg);
+    else if (arg === '--provider') params.provider = takeVal(arg);
     else if (arg === '--max-tokens') {
-      const val = parseNonNegativeInt(arg, requireValue(arg, i));
+      const val = parseNonNegativeInt(arg, takeVal(arg));
       if (val < 1) throw new Error('--max-tokens must be >= 1');
       params.maxTokens = val;
       params.maxTokensExplicit = true;
-      i++;
     }
     else if (arg === '--min-quality' || arg === '--quality-threshold') {
-      params.minQuality = parseNonNegativeInt(arg, requireValue(arg, i));
-      i++;
+      params.minQuality = parseNonNegativeInt(arg, takeVal(arg));
     }
     else if (arg === '--timeout') {
-      const val = parseNonNegativeInt(arg, requireValue(arg, i));
-      if (val < 1) throw new Error('--timeout must be >= 1 ms');
+      const val = parseNonNegativeInt(arg, takeVal(arg));
+      if (val < 1 || val > MAX_TIMEOUT_MS) throw new Error(`--timeout must be between 1 and ${MAX_TIMEOUT_MS} ms`);
       params.timeoutMs = val;
-      i++;
     }
     else if (arg === '--max-retries') {
-      params.maxRetries = parseNonNegativeInt(arg, requireValue(arg, i));
-      i++;
+      params.maxRetries = parseNonNegativeInt(arg, takeVal(arg));
     }
     else if (arg === '--cache-ttl') {
-      params.cacheTtlMs = parseNonNegativeInt(arg, requireValue(arg, i)) * 1000;
-      i++;
+      params.cacheTtlMs = parseNonNegativeInt(arg, takeVal(arg)) * 1000;
     }
     else if (arg === '--cache-ttl-ms') {
-      params.cacheTtlMs = parseNonNegativeInt(arg, requireValue(arg, i));
-      i++;
+      params.cacheTtlMs = parseNonNegativeInt(arg, takeVal(arg));
     }
-    else if (arg === '--approval-ref') { params.approvalRef = requireValue(arg, i); i++; }
-    else if (arg === '--approve-model') { params.approveModel = requireValue(arg, i); i++; }
+    else if (arg === '--approval-ref') params.approvalRef = takeVal(arg);
+    else if (arg === '--approve-model') params.approveModel = takeVal(arg);
     else if (arg === '--deny-approval') params.denyApproval = true;
     else if (arg === '--non-interactive') params.nonInteractive = true;
     else if (arg === '--include-meta') params.includeMeta = true;
     else if (arg === '--json') params.json = true;
-    else if (arg === '--sort' || arg === '-s') { params.sort = requireValue(arg, i); i++; }
-    else if (arg === '--router' || arg === '-r') { params.router = requireValue(arg, i); i++; }
-    else if (arg === '--mode') { params.mode = requireValue(arg, i); i++; }
+    else if (arg === '--sort' || arg === '-s') params.sort = takeVal(arg);
+    else if (arg === '--router' || arg === '-r') params.router = takeVal(arg);
+    else if (arg === '--mode') params.mode = takeVal(arg);
     else if (arg === '--confirm') params.confirm = true;
-    else if (arg === '--tool') { params.tool = requireValue(arg, i); i++; }
-    else if (arg === '--tool-args') { params.toolArgs = requireValue(arg, i); i++; }
+    else if (arg === '--tool') params.tool = takeVal(arg);
+    else if (arg === '--tool-args') params.toolArgs = takeVal(arg);
     else if (arg === '--list-models' || arg === '-l') params.listModels = true;
     else if (arg === '--refresh-models') params.refreshModels = true;
     else if (arg === '--usage' || arg === '-u' || arg === '--metrics') params.usage = true;
     else if (arg.startsWith('-')) throw new Error(`Unknown CLI option: ${arg}`);
-    else if (!params.prompt) params.prompt = arg;
+    else if (!params.prompt) params.prompt = rawArg;
   }
 
   return params;
@@ -1027,8 +1061,11 @@ function computeBackoffDelayMs(retryIndex, retryConfig = DEFAULT_RETRY_CONFIG, r
 }
 
 async function fetchWithTimeout(url, fetchOptions = {}, timeoutMs = DEFAULT_TIMEOUTS.completionMs, fetchImpl = fetch) {
-  const boundedTimeout = Math.max(50, Number(timeoutMs) || DEFAULT_TIMEOUTS.completionMs);
-  const timeoutSignal = AbortSignal.timeout(boundedTimeout);
+  const numericTimeout = Number(timeoutMs);
+  if (!Number.isInteger(numericTimeout) || numericTimeout < 1 || numericTimeout > MAX_TIMEOUT_MS) {
+    throw new RangeError(`Invalid timeoutMs '${timeoutMs}': must be an integer between 1 and ${MAX_TIMEOUT_MS}`);
+  }
+  const timeoutSignal = AbortSignal.timeout(numericTimeout);
   const signal = fetchOptions.signal && typeof AbortSignal.any === 'function'
     ? AbortSignal.any([fetchOptions.signal, timeoutSignal])
     : (fetchOptions.signal || timeoutSignal);
@@ -1038,7 +1075,7 @@ async function fetchWithTimeout(url, fetchOptions = {}, timeoutMs = DEFAULT_TIME
   } catch (err) {
     const info = classifyFailure(err);
     if (info.category === 'timeout') {
-      throw new SubagentHttpError(`Request timed out after ${boundedTimeout}ms`, {
+      throw new SubagentHttpError(`Request timed out after ${numericTimeout}ms`, {
         category: 'timeout',
         transient: true,
         httpStatus: null
@@ -1227,6 +1264,9 @@ async function getOpenRouterFreeModels(forceRefresh = false, options = {}) {
     fs.mkdirSync(cacheDir, { recursive: true });
     fs.writeFileSync(cacheFile, JSON.stringify(payload, null, 2), 'utf8');
   } catch (err) {
+    if (options.strictCacheWrite) {
+      throw new Error(`Failed to write OpenRouter cache (${cacheFile}): ${err.message}`);
+    }
     logDiagnostic(`⚠️ [Cache Warning] Failed to write OpenRouter cache: ${err.message}`);
   }
 
@@ -1680,8 +1720,47 @@ function loadPendingApprovals(filePath, nowMs) {
 }
 
 function savePendingApprovals(filePath, store) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, JSON.stringify(store, null, 2), 'utf8');
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpFile = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(store, null, 2), 'utf8');
+  fs.renameSync(tmpFile, filePath);
+}
+
+function withApprovalFileLock(filePath, fn) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const lockPath = `${filePath}.lock`;
+  let lockFd = null;
+  const deadline = Date.now() + 2000;
+  while (lockFd === null) {
+    try {
+      lockFd = fs.openSync(lockPath, 'wx');
+    } catch (err) {
+      if (err && err.code === 'EEXIST') {
+        try {
+          const st = fs.statSync(lockPath);
+          if (Date.now() - st.mtimeMs > 10000) {
+            fs.unlinkSync(lockPath);
+            continue;
+          }
+        } catch (_) {}
+        if (Date.now() >= deadline) {
+          throw new Error('Timed out acquiring approval store lock');
+        }
+        const waitUntil = Date.now() + 10;
+        while (Date.now() < waitUntil) { /* short spin for cross-process atomic claim */ }
+      } else {
+        throw err;
+      }
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try { fs.closeSync(lockFd); } catch (_) {}
+    try { fs.unlinkSync(lockPath); } catch (_) {}
+  }
 }
 
 function createApprovalRecord({ candidates, task, promptDigest, minQuality, nowMs, env, approvalStore }) {
@@ -1707,9 +1786,11 @@ function createApprovalRecord({ candidates, task, promptDigest, minQuality, nowM
   }
 
   const filePath = getPendingApprovalsFilePath(env);
-  const store = loadPendingApprovals(filePath, nowMs);
-  store[token] = record;
-  savePendingApprovals(filePath, store);
+  withApprovalFileLock(filePath, () => {
+    const store = loadPendingApprovals(filePath, nowMs);
+    store[token] = record;
+    savePendingApprovals(filePath, store);
+  });
   return token;
 }
 
@@ -1719,18 +1800,22 @@ function consumeApprovalToken({ approvalRef, approveModel, task, promptDigest, m
   }
 
   let record = null;
-  let store = null;
   const filePath = getPendingApprovalsFilePath(env);
 
   if (approvalStore && typeof approvalStore.consume === 'function') {
     record = approvalStore.consume(approvalRef);
   } else {
-    store = loadPendingApprovals(filePath, nowMs);
-    record = store[approvalRef] || null;
-    if (record) {
-      // Strictly single-invocation: delete immediately once retrieved so it can never be reused
-      delete store[approvalRef];
-      try { savePendingApprovals(filePath, store); } catch (_) {}
+    try {
+      record = withApprovalFileLock(filePath, () => {
+        const store = loadPendingApprovals(filePath, nowMs);
+        const found = store[approvalRef] || null;
+        if (!found) return null;
+        delete store[approvalRef];
+        savePendingApprovals(filePath, store);
+        return found;
+      });
+    } catch (_) {
+      return { valid: false, reason: 'approval_storage_error' };
     }
   }
 
@@ -1779,11 +1864,13 @@ function invalidateApprovalToken(approvalRef, env, approvalStore) {
   const filePath = getPendingApprovalsFilePath(env);
   if (!fs.existsSync(filePath)) return;
   try {
-    const store = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    if (store && store[approvalRef]) {
-      delete store[approvalRef];
-      savePendingApprovals(filePath, store);
-    }
+    withApprovalFileLock(filePath, () => {
+      const store = loadPendingApprovals(filePath, Date.now());
+      if (store && store[approvalRef]) {
+        delete store[approvalRef];
+        savePendingApprovals(filePath, store);
+      }
+    });
   } catch (_) {}
 }
 
@@ -2344,7 +2431,8 @@ async function isModelVerifiedFree(modelId, options = {}) {
     const freeData = await getOpenRouterFreeModels(false, options);
     const found = freeData.models.find(m => m.id === modelId);
     return !!(found && hasStrictZeroPricing(found));
-  } catch (_) {
+  } catch (err) {
+    if (options.throwOnCatalogError) throw err;
     return false;
   }
 }
@@ -2546,7 +2634,7 @@ async function callOpenRouter(prompt, systemPrompt, model = 'openrouter/free', m
   const targetModel = model || 'openrouter/free';
 
   // Hardcoded safety barrier BEFORE key check or HTTP call: strictly verified $0 models allowed
-  const isVerified = await isModelVerifiedFree(targetModel, { ...options, provider: 'openrouter' });
+  const isVerified = await isModelVerifiedFree(targetModel, { ...options, provider: 'openrouter', throwOnCatalogError: true });
   if (!isVerified) {
     throw new Error(`[OpenRouter Safety Guard] Blocked paid/unverified model call '${targetModel}'. Only verified zero-cost free models are permitted. Zero paid tokens allowed.`);
   }
@@ -2776,6 +2864,30 @@ async function dispatchToSubagent(prompt, systemPrompt, tier = 'fast', preferred
     logDiagnostic(`⚠️ [Discovery Warning] ${dErr.provider}: ${dErr.error}`);
   }
 
+  // Handle explicit approval actions (--deny-approval or relay) before qualification score shortcuts
+  if (options.denyApproval || options.approvalRef || options.approveModel) {
+    const eligibleDiscovered = discoveredModels.filter(m =>
+      (!provFilter || m.provider === provFilter) &&
+      (!preferredModel || m.id === preferredModel) &&
+      hasStrictZeroPricing(m) &&
+      !isBlacklistedPaidModel(m.id, m.provider) &&
+      isCompatibleWithTask(m, task) &&
+      !!keys[m.provider]
+    );
+    const approval = await handleQualityFloorApproval({
+      belowThresholdCandidates: eligibleDiscovered,
+      task,
+      prompt,
+      systemPrompt,
+      minQuality: cfg.minQuality,
+      options
+    });
+    if (!approval.approved) {
+      return approval.result;
+    }
+    return await runCascade([approval.candidate], prompt, systemPrompt, maxTokens, cfg.retry, discoveryErrors, options);
+  }
+
   // If explicit model passed, validate it against discovered models (strict $0 + compatibility + quality gate)
   if (preferredModel) {
     const zeroCostMatches = discoveredModels.filter(m =>
@@ -2957,7 +3069,10 @@ async function printModelList(sortKey = 'intelligence', options = {}) {
     console.log(`🔍 Querying verified Zero-Cost models (Sorted by: ${sortKey}, Threshold: >= ${cfg.minQuality})...\n`);
   }
 
-  const data = await getOpenRouterFreeModels(!!options.forceRefresh, options);
+  const data = await getOpenRouterFreeModels(!!options.forceRefresh, {
+    ...options,
+    strictCacheWrite: !!options.forceRefresh
+  });
   const eligible = deduplicateModels(
     data.models.filter(m =>
       hasStrictZeroPricing(m) &&
@@ -3297,11 +3412,32 @@ async function handleNotion(params) {
         }
       });
 
-      const req = https.request({
+      let settled = false;
+      let req = null;
+      const cleanup = () => { clearTimeout(deadlineTimer); };
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err instanceof Error ? err : new Error(String(err)));
+      };
+      const succeed = (val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(val);
+      };
+
+      const deadlineTimer = setTimeout(() => {
+        const timeoutErr = new Error(`Notion MCP request timed out after ${cfg.timeouts.completionMs}ms`);
+        if (req) req.destroy(timeoutErr);
+        fail(timeoutErr);
+      }, cfg.timeouts.completionMs);
+
+      req = https.request({
         hostname: 'mcp.notion.com',
         path: '/mcp',
         method: 'POST',
-        timeout: cfg.timeouts.completionMs,
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json, text/event-stream',
@@ -3311,9 +3447,11 @@ async function handleNotion(params) {
       }, (res) => {
         let body = '';
         res.on('data', chunk => { body += chunk; });
+        res.on('error', fail);
         res.on('end', () => {
+          if (settled) return;
           if (res.statusCode >= 400) {
-            return reject(new Error(`Notion MCP returned HTTP ${res.statusCode}: ${sanitizeSecretText(body)}`));
+            return fail(new Error(`Notion MCP returned HTTP ${res.statusCode}: ${sanitizeSecretText(body)}`));
           }
           try {
             let jsonStr = body;
@@ -3326,29 +3464,38 @@ async function handleNotion(params) {
               }
             }
             const parsed = JSON.parse(jsonStr);
+            if (parsed?.error) {
+              return fail(new Error(`Notion MCP JSON-RPC error: ${sanitizeSecretText(parsed.error.message || JSON.stringify(parsed.error))}`));
+            }
+            if (parsed?.result?.isError === true) {
+              const errText = parsed?.result?.content?.[0]?.text || JSON.stringify(parsed.result);
+              return fail(new Error(`Notion MCP tool error: ${sanitizeSecretText(errText)}`));
+            }
             const content = parsed?.result?.content?.[0]?.text;
             if (content) {
               try {
-                return resolve(JSON.parse(content));
+                return succeed(JSON.parse(content));
               } catch (_) {
-                return resolve(content);
+                return succeed(content);
               }
             }
-            resolve(parsed.result || parsed);
+            succeed(parsed.result || parsed);
           } catch (_) {
-            resolve(body);
+            succeed(body);
           }
         });
       });
 
-      req.on('timeout', () => {
-        req.destroy(new Error(`Notion MCP request timed out after ${cfg.timeouts.completionMs}ms`));
-      });
-      req.on('error', reject);
+      req.on('error', fail);
       req.write(payload);
       req.end();
     });
   }
+
+  const logNotionProgress = (msg) => {
+    if (params.json) console.error(msg);
+    else console.log(msg);
+  };
 
   if (mode === 'write') {
     if (!params.confirm) {
@@ -3382,7 +3529,7 @@ async function handleNotion(params) {
           return;
         }
       }
-      console.log(`⏳ Executing Notion MCP mutation tool: ${params.tool}...`);
+      logNotionProgress(`⏳ Executing Notion MCP mutation tool: ${params.tool}...`);
       try {
         const res = await callNotionMcp(params.tool, argsObj);
         console.log('✅ [Notion Operator] Mutation Succeeded:');
@@ -3395,7 +3542,7 @@ async function handleNotion(params) {
       }
     }
 
-    console.log(`⏳ Executing Notion mutation: "${query}"...`);
+    logNotionProgress(`⏳ Executing Notion mutation: "${query}"...`);
     const systemPrompt = `You are the Notion Operator Subagent.
 Report exact updated properties, status, and URL for the mutation instruction.`;
     const result = await dispatchToSubagent(
@@ -3426,7 +3573,7 @@ Report exact updated properties, status, and URL for the mutation instruction.`;
 
   if (isPageIdOrUrl || params.tool === 'notion-fetch') {
     const pageId = query.trim().replace(/^.*\/p\//, '').split('?')[0];
-    console.log(`📄 [Notion Subagent] Fetching Notion page: "${pageId}"...`);
+    logNotionProgress(`📄 [Notion Subagent] Fetching Notion page: "${pageId}"...`);
     try {
       fetchedPage = await callNotionMcp('notion-fetch', { id: pageId });
       searchResult = fetchedPage;
@@ -3436,13 +3583,13 @@ Report exact updated properties, status, and URL for the mutation instruction.`;
       return;
     }
   } else {
-    console.log(`🔍 [Notion Subagent] Querying Notion for: "${query}"...`);
+    logNotionProgress(`🔍 [Notion Subagent] Querying Notion for: "${query}"...`);
     try {
       searchResult = await callNotionMcp('notion-search', { query });
       const results = Array.isArray(searchResult?.results) ? searchResult.results : [];
       const match = results.find(r => r.type === 'page' && r.title && r.title.toLowerCase().includes(query.trim().toLowerCase()));
       if (match && match.id) {
-        console.log(`📄 [Notion Subagent] Auto-fetching matching page content for "${match.title}" (${match.id})...`);
+        logNotionProgress(`📄 [Notion Subagent] Auto-fetching matching page content for "${match.title}" (${match.id})...`);
         try {
           fetchedPage = await callNotionMcp('notion-fetch', { id: match.id });
         } catch (_) {}
@@ -3522,7 +3669,8 @@ async function main() {
       if (!params.json) console.log('🔄 Refreshing OpenRouter free models cache...');
       const data = await getOpenRouterFreeModels(true, {
         cacheTtlMs: params.cacheTtlMs,
-        timeoutMs: params.timeoutMs
+        timeoutMs: params.timeoutMs,
+        strictCacheWrite: true
       });
       if (params.json) {
         console.log(JSON.stringify({ status: 'refreshed', updatedAt: data.updatedAt, count: data.count }, null, 2));

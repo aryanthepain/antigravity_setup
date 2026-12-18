@@ -18,11 +18,20 @@ function makeTempEnv(rules) {
   const traceFile = path.join(dir, 'mock_trace.jsonl');
   const stateFile = path.join(dir, 'mock_state.json');
   fs.writeFileSync(configFile, JSON.stringify({ rules }, null, 2), 'utf8');
+  const baseEnv = { ...process.env };
+  for (const key of Object.keys(baseEnv)) {
+    if (
+      key.startsWith('SUBAGENT_') ||
+      ['OPENROUTER_API_KEY', 'GROQ_API_KEY', 'MISTRAL_API_KEY', 'GEMINI_API_KEY', 'NODE_OPTIONS'].includes(key)
+    ) {
+      delete baseEnv[key];
+    }
+  }
   return {
     dir,
     traceFile,
     env: {
-      ...process.env,
+      ...baseEnv,
       SUBAGENT_CACHE_DIR: dir,
       SUBAGENT_MOCK_CONFIG: configFile,
       SUBAGENT_MOCK_TRACE: traceFile,
