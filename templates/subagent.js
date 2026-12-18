@@ -1,35 +1,89 @@
 #!/usr/bin/env node
 /**
  * 🤖 Antigravity Asymmetric Subagent Runner (2026)
- * 
- * Purpose: Enables the Chief Orchestrator model to delegate token-heavy tasks 
+ *
+ * Purpose: Enables the Chief Orchestrator model to delegate token-heavy tasks
  * (codebase surveys, multi-file scans, code generation, adversarial reviews, and log compression)
- * to fast, free submodels (Groq LPU, Mistral Codestral, Google Gemini, OpenRouter) 
+ * to fast, strictly zero-cost submodels (Groq LPU, Mistral Codestral, Google Gemini, OpenRouter)
  * without bloating the primary conversation context window (<600 tokens active state).
- * 
+ *
  * Features:
- *   - Groq LPU Neural Router (<150ms dynamic model arbitration)
- *   - Dynamic OpenRouter Free Model Discovery & Intelligence/Capability Scoring
- *   - Strict Zero-Cost Enforcement (Guaranteed 100% free models only)
- *   - Automatic Resilient Cascade Fallbacks (HTTP 429 rate limit tolerance)
- * 
- * Usage:
- *   node ./scripts/subagent.js --task research --query "How does auth work?" --files "src/auth.ts,src/server.ts"
- *   node ./scripts/subagent.js --task code --file "src/utils.ts" --prompt "Add UUID generator"
- *   node ./scripts/subagent.js --task review [--diff | --file "src/main.ts"]
- *   node ./scripts/subagent.js --task compress --file "build.log"
- *   node ./scripts/subagent.js --task ask --prompt "..." --tier [fast|code|reasoning|cheap]
- *   node ./scripts/subagent.js --list-models [--sort intelligence|latest|code|reasoning]
- *   node ./scripts/subagent.js --refresh-models
+ *   - Strict Zero-Cost Enforcement ($0.00 verified input AND $0.00 output pricing only)
+ *   - Provider-Aware Capability & Modality Filtering + Alias/Duplicate Elimination
+ *   - Configurable Quality Scoring & Threshold (Default: 90) with Explicit Single-Invocation Approval
+ *   - Task-Aware Ranking + Validated Groq LPU Neural Router
+ *   - Bounded Exponential-Backoff Retries (with Jitter & Retry-After) + Deduplicated Cascading
+ *   - Bounded HTTP Timeouts & TTL-Backed Model Discovery Cache
  */
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const readline = require('readline');
 const { execSync } = require('child_process');
 
-// Cache directory setup
-const CACHE_DIR = path.join(process.env.USERPROFILE || process.env.HOME || '.', '.gemini', 'config', 'cache');
-const OPENROUTER_CACHE_FILE = path.join(CACHE_DIR, 'openrouter_free_models.json');
+const DEFAULT_MAX_TOKENS = 4096;
+const DEFAULT_COMPRESS_MAX_TOKENS = 1024;
+const DEFAULT_QUALITY_THRESHOLD = 90;
+const DEFAULT_CACHE_TTL_MS = 45 * 60 * 1000;
+const CACHE_SCHEMA_VERSION = 2;
+
+const DEFAULT_TIMEOUTS = {
+  discoveryMs: 8000,
+  routerMs: 5000,
+  completionMs: 45000,
+  metricsMs: 8000
+};
+
+const DEFAULT_RETRY_CONFIG = {
+  maxRetries: 2,
+  baseDelayMs: 500,
+  maxDelayMs: 5000,
+  retryAfterCapMs: 5000
+};
+
+const EXIT_CODES = {
+  SUCCESS: 0,
+  ERROR: 1,
+  APPROVAL_REQUIRED: 2,
+  APPROVAL_UNAVAILABLE: 2,
+  APPROVAL_DENIED: 3
+};
+
+const RECENCY_2026_EPOCH_SEC = 1767225600;
+
+function getCacheDir(env = process.env) {
+  if (env.SUBAGENT_CACHE_DIR && env.SUBAGENT_CACHE_DIR.trim()) {
+    return path.resolve(env.SUBAGENT_CACHE_DIR.trim());
+  }
+  const home = env.USERPROFILE || env.HOME || '.';
+  return path.join(home, '.gemini', 'config', 'cache');
+}
+
+function getCacheFilePath(env = process.env) {
+  return path.join(getCacheDir(env), 'openrouter_free_models.json');
+}
+
+function getPendingApprovalsFilePath(env = process.env) {
+  return path.join(getCacheDir(env), 'pending_approvals.json');
+}
+
+function getKeys(env = process.env) {
+  return {
+    gemini: env.GEMINI_API_KEY || '',
+    groq: env.GROQ_API_KEY || '',
+    mistral: env.MISTRAL_API_KEY || '',
+    openrouter: env.OPENROUTER_API_KEY || ''
+  };
+}
+
+// Live dynamic KEYS getter object for backward compatibility
+const KEYS = {
+  get gemini() { return process.env.GEMINI_API_KEY; },
+  get groq() { return process.env.GROQ_API_KEY; },
+  get mistral() { return process.env.MISTRAL_API_KEY; },
+  get openrouter() { return process.env.OPENROUTER_API_KEY; }
+};
 
 // Subagent Provider Dashboard & Usage URLs
 const PROVIDER_LINKS = {
@@ -65,12 +119,104 @@ const PROVIDER_LINKS = {
   }
 };
 
+// Verified zero-cost direct provider models (free-tier policies)
+const DIRECT_FREE_REGISTRY = {
+  groq: [
+    {
+      id: 'openai/gpt-oss-120b',
+      provider: 'groq',
+      name: 'Groq LPU: GPT-OSS 120B',
+      pricing: { prompt: 0, completion: 0, verifiedZeroCost: true, verificationSource: 'direct_free_tier_registry' },
+      architecture: { input_modalities: ['text'], output_modalities: ['text'], modality: 'text->text' },
+      context_length: 131072,
+      parameterCountB: 120,
+      hasReasoning: true,
+      isCodeSpecialist: false,
+      curatedBaseScore: 95,
+      created: 1775000000,
+      description: 'Ultra-fast 120B model on Groq LPU free tier'
+    },
+    {
+      id: 'qwen/qwen3.8-27b',
+      provider: 'groq',
+      name: 'Groq LPU: Qwen 3.8 27B',
+      pricing: { prompt: 0, completion: 0, verifiedZeroCost: true, verificationSource: 'direct_free_tier_registry' },
+      architecture: { input_modalities: ['text'], output_modalities: ['text'], modality: 'text->text' },
+      context_length: 131072,
+      parameterCountB: 27,
+      hasReasoning: true,
+      isCodeSpecialist: true,
+      curatedBaseScore: 90,
+      created: 1776000000,
+      description: 'Fast 27B reasoning & routing model on Groq LPU free tier'
+    }
+  ],
+  mistral: [
+    {
+      id: 'codestral-latest',
+      provider: 'mistral',
+      name: 'Mistral Codestral',
+      pricing: { prompt: 0, completion: 0, verifiedZeroCost: true, verificationSource: 'direct_free_tier_registry' },
+      architecture: { input_modalities: ['text'], output_modalities: ['text'], modality: 'text->text' },
+      context_length: 256000,
+      parameterCountB: null,
+      hasReasoning: false,
+      isCodeSpecialist: true,
+      curatedBaseScore: 95,
+      created: 1775000000,
+      description: 'Surgical code generation & patch synthesis on Mistral free tier'
+    }
+  ],
+  gemini: [
+    {
+      id: 'gemini-3.8-flash',
+      provider: 'gemini',
+      name: 'Google Gemini 3.8 Flash',
+      pricing: { prompt: 0, completion: 0, verifiedZeroCost: true, verificationSource: 'direct_free_tier_registry' },
+      architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'], modality: 'text+image->text' },
+      supportedGenerationMethods: ['generateContent'],
+      context_length: 1000000,
+      parameterCountB: null,
+      hasReasoning: true,
+      isCodeSpecialist: false,
+      curatedBaseScore: 96,
+      created: 1776000000,
+      description: '1M-context multimodal reasoning on Gemini free tier'
+    }
+  ]
+};
+
+const PAID_BLACKLIST_KEYWORDS = [
+  'gpt-4', 'gpt-3.5', 'o1-preview', 'o1-mini', 'o3-mini',
+  'claude-3', 'claude-2', 'claude-instant',
+  'gemini-1.5-pro', 'gemini-1.0-pro',
+  'mistral-large', 'mistral-medium',
+  'command-r-plus', 'dall-e'
+];
+
+const NON_TEXT_MODEL_KEYWORDS = [
+  'lyria', 'whisper', 'tts', 'speech', 'music', 'imagen',
+  'dall-e', 'stable-diffusion', 'flux', 'embedding', 'rerank', 'moderation'
+];
+
 function wrapResponse(content, usage) {
   return {
     content: content || '',
     usage: usage || null,
     toString: () => content || ''
   };
+}
+
+function sanitizeSecretText(text) {
+  if (!text) return '';
+  return String(text)
+    .replace(/Bearer\s+[A-Za-z0-9._\-:/+=]+/gi, 'Bearer [REDACTED]')
+    .replace(/([?&](?:key|api_key|token|access_token)=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/(sk-[A-Za-z0-9_\-]{10,}|AIza[0-9A-Za-z\-_]{20,}|ghp_[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,})/g, '[REDACTED]');
+}
+
+function logDiagnostic(message) {
+  console.error(sanitizeSecretText(message));
 }
 
 // Path Traversal Security Guard: restricts file access strictly within current working directory
@@ -85,7 +231,7 @@ function isSafePath(filePath) {
 
 function readSafeFile(filePath) {
   if (!isSafePath(filePath)) {
-    console.warn(`⚠️ [Security Warning] Path traversal blocked: '${filePath}' is outside workspace.`);
+    logDiagnostic(`⚠️ [Security Warning] Path traversal blocked: '${filePath}' is outside workspace.`);
     return null;
   }
   const resolved = path.resolve(process.cwd(), filePath);
@@ -99,9 +245,56 @@ function readSafeFile(filePath) {
   return null;
 }
 
+function resolveEnvInt(val, fallback, min = 0) {
+  if (val === undefined || val === null || val === '') return fallback;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < min) return fallback;
+  return Math.floor(n);
+}
+
+function getRuntimeConfig(params = {}, options = {}, env = process.env) {
+  const pickNum = (...vals) => {
+    for (const v of vals) {
+      if (v !== undefined && v !== null && v !== '') {
+        const n = Number(v);
+        if (Number.isFinite(n)) return n;
+      }
+    }
+    return undefined;
+  };
+
+  const minQuality = pickNum(options.minQuality, params.minQuality)
+    ?? resolveEnvInt(env.SUBAGENT_MIN_QUALITY, DEFAULT_QUALITY_THRESHOLD, 0);
+
+  const cacheTtlMs = pickNum(options.cacheTtlMs, params.cacheTtlMs)
+    ?? (env.SUBAGENT_CACHE_TTL_MS !== undefined
+      ? resolveEnvInt(env.SUBAGENT_CACHE_TTL_MS, DEFAULT_CACHE_TTL_MS, 0)
+      : resolveEnvInt(env.SUBAGENT_CACHE_TTL_SECONDS, DEFAULT_CACHE_TTL_MS / 1000, 0) * 1000);
+
+  const explicitTimeout = pickNum(options.timeoutMs, params.timeoutMs);
+  const timeouts = {
+    discoveryMs: explicitTimeout || resolveEnvInt(env.SUBAGENT_DISCOVERY_TIMEOUT_MS, DEFAULT_TIMEOUTS.discoveryMs, 100),
+    routerMs: explicitTimeout || resolveEnvInt(env.SUBAGENT_ROUTER_TIMEOUT_MS, DEFAULT_TIMEOUTS.routerMs, 100),
+    completionMs: explicitTimeout || resolveEnvInt(env.SUBAGENT_COMPLETION_TIMEOUT_MS, DEFAULT_TIMEOUTS.completionMs, 100),
+    metricsMs: explicitTimeout || resolveEnvInt(env.SUBAGENT_METRICS_TIMEOUT_MS, DEFAULT_TIMEOUTS.metricsMs, 100)
+  };
+
+  const retry = {
+    maxRetries: pickNum(options.maxRetries, params.maxRetries)
+      ?? resolveEnvInt(env.SUBAGENT_MAX_RETRIES, DEFAULT_RETRY_CONFIG.maxRetries, 0),
+    baseDelayMs: pickNum(options.baseDelayMs)
+      ?? resolveEnvInt(env.SUBAGENT_RETRY_BASE_DELAY_MS, DEFAULT_RETRY_CONFIG.baseDelayMs, 0),
+    maxDelayMs: pickNum(options.maxDelayMs)
+      ?? resolveEnvInt(env.SUBAGENT_RETRY_MAX_DELAY_MS, DEFAULT_RETRY_CONFIG.maxDelayMs, 0),
+    retryAfterCapMs: pickNum(options.retryAfterCapMs)
+      ?? resolveEnvInt(env.SUBAGENT_RETRY_AFTER_CAP_MS, DEFAULT_RETRY_CONFIG.retryAfterCapMs, 0)
+  };
+
+  return { minQuality, cacheTtlMs, timeouts, retry };
+}
+
 // Parse CLI arguments
-function parseArgs() {
-  const args = process.argv.slice(2);
+function parseArgs(argv = process.argv.slice(2)) {
   const params = {
     help: false,
     task: 'ask',
@@ -113,7 +306,8 @@ function parseArgs() {
     tier: 'fast', // fast | code | reasoning | cheap
     model: '',
     provider: '',
-    maxTokens: 1024,
+    maxTokens: DEFAULT_MAX_TOKENS,
+    maxTokensExplicit: false,
     json: false,
     sort: 'intelligence', // intelligence | latest | code | reasoning | context
     router: 'auto', // auto | groq | direct
@@ -123,29 +317,86 @@ function parseArgs() {
     mode: 'read', // read | write
     confirm: false,
     tool: '',
-    toolArgs: ''
+    toolArgs: '',
+    minQuality: null,
+    timeoutMs: null,
+    maxRetries: null,
+    cacheTtlMs: null,
+    approvalRef: '',
+    approveModel: '',
+    denyApproval: false,
+    nonInteractive: false,
+    includeMeta: false
   };
 
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
+  const requireValue = (flag, idx) => {
+    if (idx + 1 >= argv.length) {
+      throw new Error(`Missing value for CLI option ${flag}`);
+    }
+    return argv[idx + 1];
+  };
+
+  const parseNonNegativeInt = (flag, raw) => {
+    const num = Number(raw);
+    if (!Number.isInteger(num) || num < 0) {
+      throw new Error(`Invalid integer value '${raw}' for ${flag}`);
+    }
+    return num;
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
     if (arg === '--help' || arg === '-h') params.help = true;
-    else if (arg === '--task' || arg === '-t') params.task = args[++i];
-    else if (arg === '--query' || arg === '-q') params.query = args[++i];
-    else if (arg === '--prompt' || arg === '-p') params.prompt = args[++i];
-    else if (arg === '--files') params.files = (args[++i] || '').split(',').map(s => s.trim()).filter(Boolean);
-    else if (arg === '--file' || arg === '-f') params.file = args[++i];
+    else if (arg === '--task' || arg === '-t') { params.task = requireValue(arg, i); i++; }
+    else if (arg === '--query' || arg === '-q') { params.query = requireValue(arg, i); i++; }
+    else if (arg === '--prompt' || arg === '-p') { params.prompt = requireValue(arg, i); i++; }
+    else if (arg === '--files') { params.files = (requireValue(arg, i) || '').split(',').map(s => s.trim()).filter(Boolean); i++; }
+    else if (arg === '--file' || arg === '-f') { params.file = requireValue(arg, i); i++; }
     else if (arg === '--diff' || arg === '-d') params.diff = true;
-    else if (arg === '--tier') params.tier = args[++i];
-    else if (arg === '--model' || arg === '-m') params.model = args[++i];
-    else if (arg === '--provider') params.provider = args[++i];
-    else if (arg === '--max-tokens') params.maxTokens = parseInt(args[++i], 10);
+    else if (arg === '--tier') { params.tier = requireValue(arg, i); i++; }
+    else if (arg === '--model' || arg === '-m') { params.model = requireValue(arg, i); i++; }
+    else if (arg === '--provider') { params.provider = requireValue(arg, i); i++; }
+    else if (arg === '--max-tokens') {
+      const val = parseNonNegativeInt(arg, requireValue(arg, i));
+      if (val < 1) throw new Error('--max-tokens must be >= 1');
+      params.maxTokens = val;
+      params.maxTokensExplicit = true;
+      i++;
+    }
+    else if (arg === '--min-quality' || arg === '--quality-threshold') {
+      params.minQuality = parseNonNegativeInt(arg, requireValue(arg, i));
+      i++;
+    }
+    else if (arg === '--timeout') {
+      const val = parseNonNegativeInt(arg, requireValue(arg, i));
+      if (val < 1) throw new Error('--timeout must be >= 1 ms');
+      params.timeoutMs = val;
+      i++;
+    }
+    else if (arg === '--max-retries') {
+      params.maxRetries = parseNonNegativeInt(arg, requireValue(arg, i));
+      i++;
+    }
+    else if (arg === '--cache-ttl') {
+      params.cacheTtlMs = parseNonNegativeInt(arg, requireValue(arg, i)) * 1000;
+      i++;
+    }
+    else if (arg === '--cache-ttl-ms') {
+      params.cacheTtlMs = parseNonNegativeInt(arg, requireValue(arg, i));
+      i++;
+    }
+    else if (arg === '--approval-ref') { params.approvalRef = requireValue(arg, i); i++; }
+    else if (arg === '--approve-model') { params.approveModel = requireValue(arg, i); i++; }
+    else if (arg === '--deny-approval') params.denyApproval = true;
+    else if (arg === '--non-interactive') params.nonInteractive = true;
+    else if (arg === '--include-meta') params.includeMeta = true;
     else if (arg === '--json') params.json = true;
-    else if (arg === '--sort' || arg === '-s') params.sort = args[++i];
-    else if (arg === '--router' || arg === '-r') params.router = args[++i];
-    else if (arg === '--mode') params.mode = args[++i];
+    else if (arg === '--sort' || arg === '-s') { params.sort = requireValue(arg, i); i++; }
+    else if (arg === '--router' || arg === '-r') { params.router = requireValue(arg, i); i++; }
+    else if (arg === '--mode') { params.mode = requireValue(arg, i); i++; }
     else if (arg === '--confirm') params.confirm = true;
-    else if (arg === '--tool') params.tool = args[++i];
-    else if (arg === '--tool-args') params.toolArgs = args[++i];
+    else if (arg === '--tool') { params.tool = requireValue(arg, i); i++; }
+    else if (arg === '--tool-args') { params.toolArgs = requireValue(arg, i); i++; }
     else if (arg === '--list-models' || arg === '-l') params.listModels = true;
     else if (arg === '--refresh-models') params.refreshModels = true;
     else if (arg === '--usage' || arg === '-u' || arg === '--metrics') params.usage = true;
@@ -161,15 +412,15 @@ function printHelp() {
 
 Purpose:
   Delegates token-heavy tasks (research, code drafting, adversarial reviews,
-  and log compression) to ultra-fast submodels without bloating the primary
-  Orchestrator context window (<600 tokens active state).
+  and log compression) to strictly zero-cost submodels without bloating the primary
+  Orchestrator context window.
 
 Usage:
   node ./scripts/subagent.js [options]
   node ./scripts/subagent.js --task <task> [options]
 
 Tasks:
-  research, explore   Inspect code files/context and extract concise findings (<250 tokens).
+  research, explore   Inspect code files/context and extract concise findings.
   code, patch         Surgical code generation / patch drafting following Ponytail rules.
   review, adversarial Independent adversarial review on git diff or specific files.
   compress, logs      Compress verbose terminal or test runner logs down to root causes & 1-line fix.
@@ -178,282 +429,1581 @@ Tasks:
   ask (default)       General fast queries or lightweight assistant responses.
 
 Options:
-  -t, --task <type>       Task mode: research | code | review | compress | notion | usage | ask (default: ask)
-  -q, --query <string>    Research query or search question
-  -p, --prompt <string>   Prompt instructions for code, ask, or compress
-  -f, --file <path>       Target file path to inspect, modify, or review
-      --files <list>      Comma-separated list of file paths for multi-file research
-  -d, --diff              Use git diff (HEAD / staged) as context for review task
-      --tier <tier>       Model routing tier: fast | code | reasoning | cheap (default: fast)
-  -m, --model <name>      Explicit model override (e.g. openai/gpt-oss-120b, codestral-latest)
-      --provider <name>   Explicit provider name override (groq | mistral | gemini | openrouter)
-  -r, --router <name>     Router engine: groq | auto | direct (default: auto)
-  -s, --sort <criteria>   Sort OpenRouter models: intelligence | latest | code | reasoning | context
-      --mode <mode>       Notion mode: read | write (default: read)
-      --confirm           Confirm guarded write operations for Notion mutations
-  -l, --list-models       Display discovered and ranked zero-cost models table
-      --refresh-models    Force refresh of OpenRouter free models cache
-  -u, --usage, --metrics  Display live usage metrics, token quotas, and dashboard URLs for all subagents
-      --max-tokens <int>  Maximum output tokens (default: 1024)
-      --json              Output response as structured JSON ({ provider, model, output })
-  -h, --help              Show this help menu and exit
+  -t, --task <type>             Task mode: research | code | review | compress | notion | usage | ask (default: ask)
+  -q, --query <string>          Research query or search question
+  -p, --prompt <string>         Prompt instructions for code, ask, or compress
+  -f, --file <path>             Target file path to inspect, modify, or review
+      --files <list>            Comma-separated list of file paths for multi-file research
+  -d, --diff                    Use git diff (HEAD / staged) as context for review task
+      --tier <tier>             Model routing tier: fast | code | reasoning | cheap (default: fast)
+  -m, --model <name>            Explicit verified-free model override (e.g. openai/gpt-oss-120b, codestral-latest)
+      --provider <name>         Explicit provider override (groq | mistral | gemini | openrouter)
+  -r, --router <name>           Router engine: groq | auto | direct (default: auto)
+  -s, --sort <criteria>         Sort qualified models: intelligence | latest | code | reasoning | context
+      --min-quality <int>       Minimum model quality score threshold (default: ${DEFAULT_QUALITY_THRESHOLD})
+      --timeout <ms>            HTTP request timeout override in milliseconds
+      --max-retries <int>       Max transient retries per model candidate (default: ${DEFAULT_RETRY_CONFIG.maxRetries})
+      --cache-ttl <sec>         OpenRouter discovery cache TTL in seconds (default: ${DEFAULT_CACHE_TTL_MS / 1000})
+      --approval-ref <ref>      Single-invocation approval reference token for below-threshold execution
+      --approve-model <p:m>     Exact approved provider:model paired with --approval-ref
+      --deny-approval           Explicitly deny a pending below-threshold approval (exit ${EXIT_CODES.APPROVAL_DENIED})
+      --non-interactive         Force non-interactive approval behavior (never prompt stdin)
+      --include-meta            Include verified $0 meta-router (openrouter/free) in --list-models view
+      --mode <mode>             Notion mode: read | write (default: read)
+      --confirm                 Confirm guarded write operations for Notion mutations
+      --tool <name>             Explicit Notion MCP tool name
+      --tool-args <json|path>   JSON arguments or file path for --tool
+  -l, --list-models             Display discovered and ranked zero-cost models table
+      --refresh-models          Force refresh of OpenRouter free models cache
+  -u, --usage, --metrics        Display live usage metrics, token quotas, and dashboard URLs
+      --max-tokens <int>        Maximum output tokens (default: ${DEFAULT_MAX_TOKENS}; compress default: ${DEFAULT_COMPRESS_MAX_TOKENS})
+      --json                    Output structured JSON
+  -h, --help                    Show this help menu and exit
 
-Examples:
-  node ./scripts/subagent.js --usage
-  node ./scripts/subagent.js --list-models --sort intelligence
-  node ./scripts/subagent.js --task research --query "How does auth work?" --files "src/auth.ts,src/server.ts"
-  node ./scripts/subagent.js --task code --file "src/utils.ts" --prompt "Add UUID generator"
-  node ./scripts/subagent.js --task review --diff
-  node ./scripts/subagent.js --task compress --file "build.log"
-  node ./scripts/subagent.js --task ask --prompt "Explain the Karpathy ladder" --tier fast
+Exit Codes:
+  0  Success
+  1  Execution / configuration / security error
+  2  Quality-floor approval required or approval unavailable
+  3  Quality-floor approval denied or invalid approval reference
 `);
 }
 
-// Environment Keys
-const KEYS = {
-  gemini: process.env.GEMINI_API_KEY,
-  groq: process.env.GROQ_API_KEY,
-  mistral: process.env.MISTRAL_API_KEY,
-  openrouter: process.env.OPENROUTER_API_KEY,
-  // [PAID TIERS - REMOVED FROM ROTATION. Uncomment when keys are available]
-  // deepseek: process.env.DEEPSEEK_API_KEY,
-  // xai: process.env.XAI_API_KEY || process.env.GROK_API_KEY
-};
-
 // -------------------------------------------------------------
-// Dynamic OpenRouter Free Model Discovery & Intelligence Engine
+// Strict Zero-Cost Pricing & Capability Verification
 // -------------------------------------------------------------
 
-async function getOpenRouterFreeModels(forceRefresh = false) {
-  if (!forceRefresh && fs.existsSync(OPENROUTER_CACHE_FILE)) {
-    try {
-      const stats = fs.statSync(OPENROUTER_CACHE_FILE);
-      const ageMs = Date.now() - stats.mtimeMs;
-      if (ageMs < 45 * 60 * 1000) { // 45 minutes cache TTL
-        const cached = JSON.parse(fs.readFileSync(OPENROUTER_CACHE_FILE, 'utf8'));
-        if (cached && Array.isArray(cached.models) && cached.models.length > 0) {
-          return cached;
-        }
-      }
-    } catch (e) {}
+function parseStrictZeroNumber(value) {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (!/^(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) {
+      return null;
+    }
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function hasStrictZeroPricing(model) {
+  if (!model || typeof model !== 'object') return false;
+  const pricing = model.pricing;
+  if (!pricing || typeof pricing !== 'object' || Array.isArray(pricing)) return false;
+
+  if (!Object.prototype.hasOwnProperty.call(pricing, 'prompt') ||
+      !Object.prototype.hasOwnProperty.call(pricing, 'completion')) {
+    return false;
   }
 
-  try { fs.mkdirSync(CACHE_DIR, { recursive: true }); } catch (e) {}
+  const promptPrice = parseStrictZeroNumber(pricing.prompt);
+  const completionPrice = parseStrictZeroNumber(pricing.completion);
+  if (promptPrice !== 0 || completionPrice !== 0) {
+    return false;
+  }
 
-  let freeModels = [];
+  // Reject any additional per-request / per-media / search pricing > 0 or malformed
+  const extraPriceKeys = ['request', 'image', 'audio', 'web_search', 'internal_reasoning', 'input_cache_read', 'input_cache_write'];
+  for (const key of extraPriceKeys) {
+    if (pricing[key] !== undefined && pricing[key] !== null && pricing[key] !== '') {
+      const parsed = parseStrictZeroNumber(pricing[key]);
+      if (parsed === null || parsed > 0) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+function isBlacklistedPaidModel(modelId) {
+  if (!modelId || typeof modelId !== 'string') return true;
+  const lower = modelId.toLowerCase();
+  for (const keyword of PAID_BLACKLIST_KEYWORDS) {
+    if (lower.includes(keyword) && !lower.endsWith(':free')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isMetaRouterEntry(model) {
+  if (!model) return false;
+  const id = typeof model === 'string' ? model : (model.id || '');
+  if (id.toLowerCase() === 'openrouter/free') return true;
+  if (typeof model === 'object') {
+    if (model.isMetaRouter || model.is_router || model.type === 'router') return true;
+    const desc = (model.description || '').toLowerCase();
+    if (desc.includes('openrouter/free is a router') || desc.includes('selects free models at random')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isNonChatOrConstrainedModel(model) {
+  if (!model || typeof model !== 'object') return true;
+  const idLower = (model.id || '').toLowerCase();
+  const nameLower = (model.name || '').toLowerCase();
+  const descLower = (model.description || '').toLowerCase();
+
+  // Check explicit output modalities metadata first
+  const arch = model.architecture;
+  if (arch && typeof arch === 'object') {
+    if (Array.isArray(arch.output_modalities) && arch.output_modalities.length > 0) {
+      const outs = arch.output_modalities.map(x => String(x).toLowerCase());
+      if (!outs.includes('text')) return true;
+    }
+    if (typeof arch.modality === 'string' && arch.modality.includes('->')) {
+      const outputSide = arch.modality.split('->')[1].toLowerCase();
+      if (!outputSide.includes('text')) return true;
+    }
+  }
+
+  // Gemini capability discovery check
+  if (Array.isArray(model.supportedGenerationMethods) && model.supportedGenerationMethods.length > 0) {
+    if (!model.supportedGenerationMethods.includes('generateContent')) return true;
+  }
+
+  // Mistral capability discovery check
+  if (model.capabilities && typeof model.capabilities === 'object') {
+    if (model.capabilities.completion_chat === false) return true;
+  }
+
+  // Constrained decoding / toolcall-only models (cannot generate freeform chat)
+  if (
+    idLower.includes('toolcall') ||
+    descLower.includes('constrained decoding model') ||
+    descLower.includes('constrained to the tools you supply')
+  ) {
+    return true;
+  }
+
+  // Defensive check for audio/music/image/embedding families if metadata omitted output_modalities
+  const hasExplicitTextOutput = Array.isArray(arch?.output_modalities) &&
+    arch.output_modalities.map(x => String(x).toLowerCase()).includes('text');
+  if (!hasExplicitTextOutput) {
+    for (const kw of NON_TEXT_MODEL_KEYWORDS) {
+      if (idLower.includes(kw) || nameLower.includes(kw)) return true;
+    }
+  } else {
+    // Even if malformed metadata claims text, explicit music/TTS/embedding IDs are excluded
+    if (idLower.includes('lyria') || idLower.includes('whisper') || idLower.includes('embedding')) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function isCompatibleWithTask(model, task = 'ask') {
+  if (!model || typeof model !== 'object') return false;
+  if (isNonChatOrConstrainedModel(model)) return false;
+  if (Array.isArray(model.supportedTasks) && model.supportedTasks.length > 0) {
+    const normalized = task === 'explore' ? 'research'
+      : task === 'patch' ? 'code'
+      : task === 'adversarial' ? 'review'
+      : task === 'logs' ? 'compress'
+      : task;
+    if (!model.supportedTasks.includes(normalized) && !model.supportedTasks.includes('*')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function extractAliasFamilyKey(id) {
+  const clean = String(id || '')
+    .toLowerCase()
+    .replace(/^~/, '')
+    .replace(/:free$/, '')
+    .replace(/-latest$/, '');
+  const parts = clean.split('/');
+  if (parts.length < 2) return clean;
+  const vendor = parts[0];
+  const rest = parts.slice(1).join('/');
+  // Strip trailing version segments like -v1.1 or -5.3 to link ~vendor/family-latest to vendor/family-5.3
+  const baseFamily = rest.replace(/[-_](?:v?\d+(?:\.\d+)*|preview|instruct|it|reasoning|chat)$/gi, '');
+  return `${vendor}/${baseFamily || rest}`;
+}
+
+function deduplicateModels(models) {
+  const concreteIds = new Set();
+  const concreteFamilies = new Map();
+
+  for (const m of models) {
+    const id = String(m.id || '');
+    if (!id.startsWith('~') && !isAliasRedirect(m)) {
+      concreteIds.add(`${m.provider || 'openrouter'}:${id.toLowerCase()}`);
+      const famKey = `${m.provider || 'openrouter'}:${extractAliasFamilyKey(id)}`;
+      if (!concreteFamilies.has(famKey)) {
+        concreteFamilies.set(famKey, id);
+      }
+      if (m.canonical_slug) {
+        concreteIds.add(`${m.provider || 'openrouter'}:${String(m.canonical_slug).toLowerCase()}`);
+      }
+    }
+  }
+
+  const dedupedMap = new Map();
+  for (const m of models) {
+    const provider = m.provider || 'openrouter';
+    const id = String(m.id || '');
+    const idLower = id.toLowerCase();
+
+    // Exclude ~ aliases and redirect entries when they resolve to an underlying concrete model
+    if (id.startsWith('~') || isAliasRedirect(m)) {
+      const stripped = `${provider}:${idLower.replace(/^~/, '')}`;
+      const famKey = `${provider}:${extractAliasFamilyKey(id)}`;
+      const slugKey = m.canonical_slug ? `${provider}:${String(m.canonical_slug).toLowerCase()}` : '';
+      if (concreteIds.has(stripped) || concreteFamilies.has(famKey) || (slugKey && concreteIds.has(slugKey))) {
+        continue;
+      }
+      // Even without an exact local match, ~ redirect aliases are non-canonical proxies if any concrete entry exists
+      if (id.startsWith('~')) {
+        continue;
+      }
+    }
+
+    const dedupeKey = m.canonical_slug && !String(m.canonical_slug).startsWith('~')
+      ? `${provider}:slug:${String(m.canonical_slug).toLowerCase()}`
+      : `${provider}:${idLower}`;
+
+    const existing = dedupedMap.get(dedupeKey);
+    if (!existing) {
+      dedupedMap.set(dedupeKey, m);
+    } else {
+      // Keep the concrete/higher-quality entry
+      const existingScore = existing.qualityScore ?? existing.intelligenceScore ?? 0;
+      const candidateScore = m.qualityScore ?? m.intelligenceScore ?? 0;
+      if (candidateScore > existingScore) {
+        dedupedMap.set(dedupeKey, m);
+      }
+    }
+  }
+
+  return Array.from(dedupedMap.values());
+}
+
+function isAliasRedirect(m) {
+  if (!m || typeof m !== 'object') return false;
+  const desc = (m.description || '').toLowerCase();
+  return desc.includes('always redirects to') || desc.includes('redirects to the latest');
+}
+
+// -------------------------------------------------------------
+// Explainable Quality Scoring & Provider-Specific Score Mapping
+// -------------------------------------------------------------
+
+function extractModelParams(m) {
+  if (!m || typeof m !== 'object') return { totalB: null, activeB: null };
+
+  if (typeof m.parameterCountB === 'number' && Number.isFinite(m.parameterCountB)) {
+    return { totalB: m.parameterCountB, activeB: m.activeParameterCountB ?? null };
+  }
+  if (typeof m.parameters_b === 'number' && Number.isFinite(m.parameters_b)) {
+    return { totalB: m.parameters_b, activeB: m.active_parameters_b ?? null };
+  }
+
+  const combined = `${m.id || ''} ${m.name || ''} ${m.description || ''}`;
+  let totalB = null;
+  let activeB = null;
+
+  // Pattern 1: "X active parameters out of Y total"
+  const activeOfTotal = combined.match(/(\d+(?:\.\d+)?)\s*b\s+active\s+(?:parameters\s+)?out\s+of\s+(\d+(?:\.\d+)?)\s*b\s+total/i);
+  if (activeOfTotal) {
+    activeB = parseFloat(activeOfTotal[1]);
+    totalB = parseFloat(activeOfTotal[2]);
+    return { totalB, activeB };
+  }
+
+  // Pattern 2: MoE notation like "550b-a55b", "30b-a3b", "26b a4b"
+  const moeMatch = combined.match(/(\d+(?:\.\d+)?)\s*b[-_\s]+a(\d+(?:\.\d+)?)\s*b\b/i);
+  if (moeMatch) {
+    totalB = parseFloat(moeMatch[1]);
+    activeB = parseFloat(moeMatch[2]);
+    return { totalB, activeB };
+  }
+
+  // Pattern 3: Explicit total/dense descriptors in description
+  const explicitTotal = combined.match(/(\d+(?:\.\d+)?)\s*b(?:[-_\s]+(?:total|dense|parameter|parameters))/i);
+  if (explicitTotal) {
+    totalB = parseFloat(explicitTotal[1]);
+    return { totalB, activeB };
+  }
+
+  // Pattern 4: Standalone model parameter token in ID/name (not prefixed by 'a' active MoE like a3b)
+  const idAndName = `${m.id || ''} ${m.name || ''}`;
+  const standaloneMatches = [...idAndName.matchAll(/(?:^|[-_/\s:])(\d+(?:\.\d+)?)\s*b(?=$|[-_/\s:])/gi)];
+  if (standaloneMatches.length > 0) {
+    const nums = standaloneMatches.map(match => parseFloat(match[1])).filter(n => Number.isFinite(n) && n > 0);
+    if (nums.length > 0) {
+      totalB = Math.max(...nums);
+    }
+  }
+
+  return { totalB, activeB };
+}
+
+function extractProviderQualityScore(m) {
+  if (!m || typeof m !== 'object') return null;
+  const candidateFields = [
+    ['quality_score', m.quality_score],
+    ['provider_quality_score', m.provider_quality_score],
+    ['intelligence_score', m.intelligence_score],
+    ['benchmark_score', m.benchmark_score],
+    ['capabilities.quality_score', m.capabilities?.quality_score]
+  ];
+
+  for (const [field, raw] of candidateFields) {
+    if (raw !== undefined && raw !== null && typeof raw !== 'boolean') {
+      const parsed = parseStrictZeroNumber(raw);
+      if (parsed !== null) {
+        const normalized = parsed > 0 && parsed <= 1 ? Math.round(parsed * 100) : Math.round(parsed);
+        return { score: Math.max(0, normalized), field };
+      }
+    }
+  }
+  return null;
+}
+
+function evaluateModelQuality(m) {
+  const text = `${m.description || ''} ${m.name || ''} ${m.id || ''}`.toLowerCase();
+  const { totalB, activeB } = extractModelParams(m);
+  const hasReasoningFlag = !!(m.hasReasoning || (m.reasoning && (m.reasoning.default_enabled || m.reasoning.mandatory)));
+  const hasReasoningText = /\b(reasoning|thinking|deepseek-r1|r1)\b/i.test(text);
+  const isReasoning = hasReasoningFlag || hasReasoningText;
+  const isCodeSpecialist = !!(m.isCodeSpecialist || /\b(code|coder|coding|codestral|programming|swe)\b/i.test(text));
+  const contextLen = Number(m.context_length || 0);
+  const is2026Release = Number(m.created || 0) >= RECENCY_2026_EPOCH_SEC;
+
+  // Check provider-specific quality score first
+  const providerQuality = extractProviderQualityScore(m);
+  if (providerQuality !== null) {
+    let score = providerQuality.score;
+    let smallModelPenalty = 0;
+    if (totalB !== null && totalB <= 4) {
+      smallModelPenalty = -35;
+      score = Math.max(0, Math.min(score + smallModelPenalty, 50));
+    }
+    const codeBonus = isCodeSpecialist ? 30 : 0;
+    const reasoningBonus = isReasoning ? 25 : 0;
+    return {
+      qualityScore: score,
+      intelligenceScore: score,
+      codeScore: score + codeBonus,
+      reasoningScore: score + reasoningBonus,
+      qualitySource: 'provider',
+      providerScoreField: providerQuality.field,
+      totalB,
+      activeB,
+      hasReasoning: isReasoning,
+      isCodeSpecialist,
+      breakdown: {
+        providerScore: providerQuality.score,
+        smallModelPenalty,
+        total: score
+      }
+    };
+  }
+
+  // Common deterministic fallback scoring
+  let baseScaleScore = 25;
+  let smallModelPenalty = 0;
+  let capReason = null;
+
+  if (typeof m.curatedBaseScore === 'number') {
+    baseScaleScore = m.curatedBaseScore;
+  } else if (totalB !== null) {
+    if (totalB >= 400) baseScaleScore = 105;
+    else if (totalB >= 100) baseScaleScore = 85;
+    else if (totalB >= 65) baseScaleScore = 75;
+    else if (totalB >= 24) baseScaleScore = (activeB !== null && activeB <= 4) ? 56 : 62;
+    else if (totalB >= 12) baseScaleScore = 45;
+    else if (totalB > 4) baseScaleScore = 30;
+    else {
+      baseScaleScore = 10;
+      smallModelPenalty = -35;
+      capReason = 'small_model_<=4B';
+    }
+  } else {
+    capReason = 'unknown_scale_no_provider_score';
+  }
+
+  // Bounded capability & evidence bonuses so recency/context/reasoning labels alone cannot inflate weak models >= 90
+  const reasoningBonus = hasReasoningFlag ? 15 : (hasReasoningText ? 10 : 0);
+  const codeBonus = isCodeSpecialist ? 10 : 0;
+  const contextBonus = contextLen >= 1000000 ? 15 : (contextLen >= 256000 ? 10 : (contextLen >= 128000 ? 6 : 0));
+  const recencyBonus = is2026Release ? 10 : 0;
+
+  let rawTotal = baseScaleScore + smallModelPenalty + reasoningBonus + codeBonus + contextBonus + recencyBonus;
+  let qualityScore = Math.max(0, rawTotal);
+
+  if (typeof m.curatedBaseScore !== 'number') {
+    if (totalB !== null && totalB <= 4) {
+      qualityScore = Math.min(qualityScore, 45);
+    } else if (totalB !== null && totalB < 12) {
+      qualityScore = Math.min(qualityScore, 75);
+    } else if (totalB === null) {
+      qualityScore = Math.min(qualityScore, 65);
+    }
+  }
+
+  if (isMetaRouterEntry(m)) {
+    qualityScore = Math.min(qualityScore, 40);
+  }
+
+  const taskCodeScore = qualityScore + (isCodeSpecialist ? 30 : 0);
+  const taskReasoningScore = qualityScore + (isReasoning ? 25 : 0);
+
+  return {
+    qualityScore,
+    intelligenceScore: qualityScore,
+    codeScore: taskCodeScore,
+    reasoningScore: taskReasoningScore,
+    qualitySource: 'fallback',
+    providerScoreField: null,
+    totalB,
+    activeB,
+    hasReasoning: isReasoning,
+    isCodeSpecialist,
+    breakdown: {
+      baseScaleScore,
+      smallModelPenalty,
+      reasoningBonus,
+      codeBonus,
+      contextBonus,
+      recencyBonus,
+      capReason,
+      total: qualityScore
+    }
+  };
+}
+
+function scoreModel(m) {
+  return evaluateModelQuality(m);
+}
+
+// -------------------------------------------------------------
+// HTTP Reliability: Timeouts, Safe Error Parsing, Retries
+// -------------------------------------------------------------
+
+function parseRetryAfterMs(headerValue, nowMs = Date.now()) {
+  if (!headerValue || typeof headerValue !== 'string') return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    return Number.isFinite(seconds) && seconds >= 0 ? Math.round(seconds * 1000) : null;
+  }
+
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, dateMs - nowMs);
+  }
+  return null;
+}
+
+async function readErrorBodySafely(res) {
   try {
-    const res = await fetch('https://openrouter.ai/api/v1/models');
-    if (res.ok) {
-      const json = await res.json();
-      if (json && Array.isArray(json.data)) {
-        freeModels = json.data.filter(m => {
-          // Hard rejection if pricing is non-zero
-          const promptPrice = m.pricing ? parseFloat(m.pricing.prompt || '0') : 0;
-          const completionPrice = m.pricing ? parseFloat(m.pricing.completion || '0') : 0;
-          if (promptPrice > 0 || completionPrice > 0) return false;
-
-          // Must either end in :free or have verified $0.00 pricing
-          const isExplicitFree = m.id.endsWith(':free');
-          const isExplicitZeroPrice = m.pricing && promptPrice === 0 && completionPrice === 0;
-          return isExplicitFree || isExplicitZeroPrice;
-        });
-      }
-    }
-  } catch (e) {
-    if (fs.existsSync(OPENROUTER_CACHE_FILE)) {
-      try { return JSON.parse(fs.readFileSync(OPENROUTER_CACHE_FILE, 'utf8')); } catch (err) {}
-    }
+    const raw = await res.text();
+    if (!raw) return '';
+    try {
+      const parsed = JSON.parse(raw);
+      const msg = parsed?.error?.message || parsed?.message || parsed?.detail;
+      if (msg) return sanitizeSecretText(String(msg)).slice(0, 300);
+    } catch (_) {}
+    return sanitizeSecretText(raw.replace(/\s+/g, ' ').trim()).slice(0, 300);
+  } catch (_) {
+    return '';
   }
+}
 
-  function scoreModel(m) {
-    let base = 0;
-    let codeScore = 0;
-    let reasoningScore = 0;
-    const text = ((m.description || '') + ' ' + (m.name || '') + ' ' + m.id).toLowerCase();
+class SubagentHttpError extends Error {
+  constructor(message, details = {}) {
+    super(sanitizeSecretText(message));
+    this.name = 'SubagentHttpError';
+    this.httpStatus = details.httpStatus ?? null;
+    this.category = details.category || 'unknown';
+    this.transient = !!details.transient;
+    this.fatal = !!details.fatal;
+    this.retryAfterMs = details.retryAfterMs ?? null;
+    this.provider = details.provider || null;
+    this.model = details.model || null;
+  }
+}
 
-    // Scale Estimation
-    if (text.includes('550b') || text.includes('ultra')) base += 100;
-    else if (text.includes('120b') || text.includes('super')) base += 70;
-    else if (text.includes('70b')) base += 50;
-    else if (text.includes('32b') || text.includes('31b') || text.includes('30b') || text.includes('27b') || text.includes('26b')) base += 35;
-    else if (text.includes('14b') || text.includes('12b') || text.includes('8b') || text.includes('7b')) base += 20;
-    else base += 10;
-
-    // Reasoning capabilities
-    if (m.reasoning && (m.reasoning.default_enabled || m.reasoning.mandatory)) {
-      base += 30;
-      reasoningScore += 40;
-    }
-    if (text.includes('reasoning') || text.includes('thinking') || text.includes('deepseek-r1') || text.includes('r1')) {
-      base += 25;
-      reasoningScore += 30;
-    }
-
-    // Code specialization
-    if (text.includes('code') || text.includes('coder') || text.includes('programming')) {
-      base += 30;
-      codeScore += 50;
-    }
-
-    // Context length bonus
-    if (m.context_length >= 1000000) base += 25;
-    else if (m.context_length >= 256000) base += 15;
-    else if (m.context_length >= 128000) base += 10;
-
-    // Recency bonus: Models released in 2026 get priority boost
-    if (m.created && m.created > 1767225600) {
-      base += 20;
-    }
-
+function classifyFailure(err, httpStatus = null, retryAfterMs = null) {
+  if (err instanceof SubagentHttpError) {
     return {
-      intelligenceScore: base,
-      codeScore: base + codeScore,
-      reasoningScore: base + reasoningScore
+      category: err.category,
+      transient: err.transient,
+      fatal: err.fatal,
+      httpStatus: err.httpStatus,
+      retryAfterMs: err.retryAfterMs
     };
   }
 
-  const enriched = freeModels.map(m => {
-    const s = scoreModel(m);
-    return {
-      id: m.id,
-      name: m.name,
-      created: m.created || 0,
-      context_length: m.context_length || 0,
-      intelligenceScore: s.intelligenceScore,
-      codeScore: s.codeScore,
-      reasoningScore: s.reasoningScore,
-      hasReasoning: !!(m.reasoning && (m.reasoning.default_enabled || m.reasoning.mandatory)),
-      description: (m.description || '').slice(0, 140)
-    };
-  });
+  const msg = String(err?.message || '').toLowerCase();
+  const code = String(err?.code || err?.cause?.code || '').toUpperCase();
+  const name = String(err?.name || '');
 
+  if (msg.includes('[openrouter safety guard]') || msg.includes('blocked paid/unverified model')) {
+    return { category: 'policy_violation', transient: false, fatal: true, httpStatus: null, retryAfterMs: null };
+  }
+  if (msg.includes('not set') || msg.includes('api key')) {
+    return { category: 'not_configured', transient: false, fatal: false, httpStatus: null, retryAfterMs: null };
+  }
+  if (httpStatus === 429) {
+    return { category: 'rate_limit', transient: true, fatal: false, httpStatus: 429, retryAfterMs };
+  }
+  if (httpStatus === 408) {
+    return { category: 'timeout', transient: true, fatal: false, httpStatus: 408, retryAfterMs: null };
+  }
+  if (httpStatus !== null && httpStatus >= 500 && httpStatus <= 599) {
+    return { category: 'server_error', transient: true, fatal: false, httpStatus, retryAfterMs };
+  }
+  if (httpStatus === 401 || httpStatus === 403) {
+    return { category: 'auth_error', transient: false, fatal: false, httpStatus, retryAfterMs: null };
+  }
+  if (httpStatus === 402) {
+    return { category: 'quota_or_payment', transient: false, fatal: false, httpStatus, retryAfterMs: null };
+  }
+  if (httpStatus === 400 || httpStatus === 422) {
+    return { category: 'bad_request', transient: false, fatal: false, httpStatus, retryAfterMs: null };
+  }
+  if (httpStatus === 404) {
+    return { category: 'not_found', transient: false, fatal: false, httpStatus, retryAfterMs: null };
+  }
+  if (name === 'TimeoutError' || name === 'AbortError' || msg.includes('timed out') || msg.includes('aborted') || code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'UND_ERR_HEADERS_TIMEOUT') {
+    return { category: 'timeout', transient: true, fatal: false, httpStatus: null, retryAfterMs: null };
+  }
+  if (['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_SOCKET'].includes(code) || msg.includes('fetch failed') || msg.includes('network') || msg.includes('socket hang up') || msg.includes('connection reset')) {
+    return { category: 'network_error', transient: true, fatal: false, httpStatus: null, retryAfterMs: null };
+  }
+  if (msg.includes('empty model output') || msg.includes('invalid json response')) {
+    return { category: 'invalid_response', transient: true, fatal: false, httpStatus, retryAfterMs: null };
+  }
+  return { category: 'unknown_error', transient: false, fatal: false, httpStatus, retryAfterMs: null };
+}
+
+function computeBackoffDelayMs(retryIndex, retryConfig = DEFAULT_RETRY_CONFIG, randomFn = Math.random) {
+  const base = Math.max(0, Number(retryConfig.baseDelayMs ?? DEFAULT_RETRY_CONFIG.baseDelayMs));
+  const maxDelay = Math.max(base, Number(retryConfig.maxDelayMs ?? DEFAULT_RETRY_CONFIG.maxDelayMs));
+  const expDelay = Math.min(maxDelay, base * Math.pow(2, retryIndex));
+  const rand = Math.min(1, Math.max(0, Number(randomFn())));
+  return Math.round(expDelay * (0.5 + rand * 0.5));
+}
+
+async function fetchWithTimeout(url, fetchOptions = {}, timeoutMs = DEFAULT_TIMEOUTS.completionMs, fetchImpl = fetch) {
+  const boundedTimeout = Math.max(50, Number(timeoutMs) || DEFAULT_TIMEOUTS.completionMs);
+  const timeoutSignal = AbortSignal.timeout(boundedTimeout);
+  const signal = fetchOptions.signal && typeof AbortSignal.any === 'function'
+    ? AbortSignal.any([fetchOptions.signal, timeoutSignal])
+    : (fetchOptions.signal || timeoutSignal);
+
+  try {
+    return await fetchImpl(url, { ...fetchOptions, signal });
+  } catch (err) {
+    const info = classifyFailure(err);
+    if (info.category === 'timeout') {
+      throw new SubagentHttpError(`Request timed out after ${boundedTimeout}ms`, {
+        category: 'timeout',
+        transient: true,
+        httpStatus: null
+      });
+    }
+    throw new SubagentHttpError(err.message || 'Network request failed', {
+      category: info.category,
+      transient: info.transient,
+      httpStatus: null
+    });
+  }
+}
+
+async function parseProviderHttpError(res, providerLabel, modelName, nowMs = Date.now()) {
+  const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'), nowMs);
+  const bodySnippet = await readErrorBodySafely(res);
+  const info = classifyFailure(null, res.status, retryAfterMs);
+
+  if (res.status === 402 || res.status === 403 || (bodySnippet && /credit|balance|quota|payment/i.test(bodySnippet))) {
+    const isPayment = res.status === 402 || /credit|balance|payment/i.test(bodySnippet);
+    if (isPayment) {
+      return new SubagentHttpError(
+        `${providerLabel} blocked (HTTP ${res.status}): ${bodySnippet || 'quota/payment guard triggered'}.`,
+        { httpStatus: res.status, category: 'quota_or_payment', transient: false, provider: providerLabel, model: modelName }
+      );
+    }
+  }
+
+  return new SubagentHttpError(
+    `${providerLabel} returned HTTP ${res.status}${bodySnippet ? `: ${bodySnippet}` : ''}`,
+    {
+      httpStatus: res.status,
+      category: info.category,
+      transient: info.transient,
+      retryAfterMs,
+      provider: providerLabel,
+      model: modelName
+    }
+  );
+}
+
+// -------------------------------------------------------------
+// Model Discovery & TTL-Backed Cache
+// -------------------------------------------------------------
+
+function normalizeOpenRouterModel(m) {
+  const quality = evaluateModelQuality(m);
+  return {
+    id: m.id,
+    provider: 'openrouter',
+    name: m.name || m.id,
+    canonical_slug: m.canonical_slug || null,
+    created: Number(m.created || 0),
+    context_length: Number(m.context_length || 0),
+    pricing: {
+      prompt: parseStrictZeroNumber(m.pricing?.prompt),
+      completion: parseStrictZeroNumber(m.pricing?.completion),
+      ...(m.pricing?.request !== undefined ? { request: parseStrictZeroNumber(m.pricing.request) } : {}),
+      ...(m.pricing?.image !== undefined ? { image: parseStrictZeroNumber(m.pricing.image) } : {}),
+      ...(m.pricing?.audio !== undefined ? { audio: parseStrictZeroNumber(m.pricing.audio) } : {})
+    },
+    architecture: m.architecture || null,
+    supported_parameters: Array.isArray(m.supported_parameters) ? m.supported_parameters : null,
+    reasoning: m.reasoning || null,
+    hasReasoning: quality.hasReasoning,
+    isCodeSpecialist: quality.isCodeSpecialist,
+    isMetaRouter: isMetaRouterEntry(m),
+    qualityScore: quality.qualityScore,
+    intelligenceScore: quality.qualityScore,
+    codeScore: quality.codeScore,
+    reasoningScore: quality.reasoningScore,
+    qualitySource: quality.qualitySource,
+    providerScoreField: quality.providerScoreField,
+    totalB: quality.totalB,
+    activeB: quality.activeB,
+    breakdown: quality.breakdown,
+    description: String(m.description || '').slice(0, 240)
+  };
+}
+
+function isValidCachedModelEntry(m) {
+  if (!m || typeof m !== 'object' || !m.id || !m.pricing) return false;
+  if (!hasStrictZeroPricing(m)) return false;
+  return typeof m.qualityScore === 'number' || typeof m.intelligenceScore === 'number';
+}
+
+function readValidOpenRouterCache(cacheFile, ttlMs, nowMs) {
+  if (!fs.existsSync(cacheFile)) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  } catch (err) {
+    logDiagnostic(`⚠️ [Cache Warning] Corrupted OpenRouter cache JSON (${err.message}); ignoring cache.`);
+    return null;
+  }
+
+  if (!parsed || typeof parsed !== 'object' || parsed.schemaVersion !== CACHE_SCHEMA_VERSION || !Array.isArray(parsed.models)) {
+    logDiagnostic('⚠️ [Cache Warning] Stale or incomplete OpenRouter cache schema; refreshing.');
+    return null;
+  }
+
+  const updatedAt = Number(parsed.updatedAt);
+  if (!Number.isFinite(updatedAt) || updatedAt > nowMs + 60000) {
+    logDiagnostic('⚠️ [Cache Warning] Invalid OpenRouter cache timestamp; refreshing.');
+    return null;
+  }
+
+  if (ttlMs <= 0 || (nowMs - updatedAt) >= ttlMs) {
+    return null;
+  }
+
+  const validModels = parsed.models.filter(m => isValidCachedModelEntry(m) && !isBlacklistedPaidModel(m.id));
+  if (parsed.models.length > 0 && validModels.length === 0) {
+    logDiagnostic('⚠️ [Cache Warning] Cached OpenRouter models failed eligibility schema checks; refreshing.');
+    return null;
+  }
+
+  return {
+    updatedAt,
+    count: validModels.length,
+    models: validModels,
+    fromCache: true
+  };
+}
+
+async function getOpenRouterFreeModels(forceRefresh = false, options = {}) {
+  const env = options.env || process.env;
+  const nowFn = options.now || Date.now;
+  const fetchImpl = options.fetchImpl || fetch;
+  const cfg = getRuntimeConfig({}, options, env);
+  const cacheDir = getCacheDir(env);
+  const cacheFile = getCacheFilePath(env);
+
+  if (!forceRefresh) {
+    const cached = readValidOpenRouterCache(cacheFile, cfg.cacheTtlMs, nowFn());
+    if (cached) return cached;
+  }
+
+  const res = await fetchWithTimeout(
+    'https://openrouter.ai/api/v1/models',
+    { method: 'GET', headers: { Accept: 'application/json' } },
+    cfg.timeouts.discoveryMs,
+    fetchImpl
+  );
+
+  if (!res.ok) {
+    throw await parseProviderHttpError(res, 'OpenRouter Discovery', 'models', nowFn());
+  }
+
+  let json;
+  try {
+    json = await res.json();
+  } catch (err) {
+    throw new SubagentHttpError(`OpenRouter Discovery returned malformed JSON: ${err.message}`, {
+      category: 'invalid_response',
+      transient: true,
+      httpStatus: res.status
+    });
+  }
+
+  if (!json || !Array.isArray(json.data)) {
+    throw new SubagentHttpError('OpenRouter Discovery returned unexpected payload (missing data array)', {
+      category: 'invalid_response',
+      transient: false,
+      httpStatus: res.status
+    });
+  }
+
+  const strictZeroModels = json.data.filter(m =>
+    m &&
+    typeof m === 'object' &&
+    typeof m.id === 'string' &&
+    !isBlacklistedPaidModel(m.id) &&
+    hasStrictZeroPricing(m)
+  );
+
+  const enriched = strictZeroModels.map(normalizeOpenRouterModel);
   const payload = {
-    updatedAt: Date.now(),
+    schemaVersion: CACHE_SCHEMA_VERSION,
+    updatedAt: nowFn(),
     count: enriched.length,
     models: enriched
   };
 
   try {
-    fs.writeFileSync(OPENROUTER_CACHE_FILE, JSON.stringify(payload, null, 2), 'utf8');
-  } catch (e) {}
-
-  return payload;
-}
-
-function getSortedModels(models, sortKey = 'intelligence') {
-  const list = [...models];
-  switch (sortKey.toLowerCase()) {
-    case 'latest':
-    case 'recency':
-      return list.sort((a, b) => (b.created || 0) - (a.created || 0));
-    case 'code':
-    case 'coding':
-      return list.sort((a, b) => b.codeScore - a.codeScore);
-    case 'reasoning':
-    case 'review':
-      return list.sort((a, b) => b.reasoningScore - a.reasoningScore);
-    case 'context':
-      return list.sort((a, b) => b.context_length - a.context_length);
-    case 'intelligence':
-    default:
-      return list.sort((a, b) => b.intelligenceScore - a.intelligenceScore);
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.writeFileSync(cacheFile, JSON.stringify(payload, null, 2), 'utf8');
+  } catch (err) {
+    logDiagnostic(`⚠️ [Cache Warning] Failed to write OpenRouter cache: ${err.message}`);
   }
+
+  return { ...payload, fromCache: false };
 }
 
-async function printModelList(sortKey = 'intelligence') {
-  console.log(`🔍 Querying latest OpenRouter Zero-Cost models (Sorted by: ${sortKey})...\n`);
-  const data = await getOpenRouterFreeModels(false);
-  const sorted = getSortedModels(data.models, sortKey);
-
-  console.log(`Found ${data.count} verified 100% Free models (Updated: ${new Date(data.updatedAt).toLocaleTimeString()}):\n`);
-  console.log(
-    'Rank'.padEnd(5) +
-    'Score'.padEnd(7) +
-    'Context'.padEnd(9) +
-    'Release'.padEnd(12) +
-    'Model ID'.padEnd(46) +
-    'Capabilities'
-  );
-  console.log('='.repeat(100));
-
-  sorted.forEach((m, idx) => {
-    const rank = `#${idx + 1}`.padEnd(5);
-    const score = `${m.intelligenceScore}`.padEnd(7);
-    const ctx = `${Math.round(m.context_length / 1000)}k`.padEnd(9);
-    const rel = (m.created ? new Date(m.created * 1000).toISOString().split('T')[0] : 'Unknown').padEnd(12);
-    const id = m.id.padEnd(46);
-    const caps = (m.hasReasoning ? '[Reasoning] ' : '') + (m.codeScore > m.intelligenceScore ? '[Code] ' : '');
-    console.log(`${rank}${score}${ctx}${rel}${id}${caps}`);
+async function discoverDirectProviderModels(providerKey, keys, cfg, options = {}) {
+  const fetchImpl = options.fetchImpl || fetch;
+  const nowFn = options.now || Date.now;
+  const baseEntries = (DIRECT_FREE_REGISTRY[providerKey] || []).map(entry => {
+    const quality = evaluateModelQuality(entry);
+    return {
+      ...entry,
+      qualityScore: quality.qualityScore,
+      intelligenceScore: quality.qualityScore,
+      codeScore: quality.codeScore,
+      reasoningScore: quality.reasoningScore,
+      qualitySource: quality.qualitySource,
+      providerScoreField: quality.providerScoreField,
+      breakdown: quality.breakdown,
+      isMetaRouter: false
+    };
   });
-  console.log('\n💡 Note: All listed models have $0.00 prompt and $0.00 completion cost.');
-}
 
-// -------------------------------------------------------------
-// Groq LPU Neural Router Engine (<150ms dynamic model decision)
-// -------------------------------------------------------------
+  if (!keys[providerKey]) return { models: [], warning: null };
 
-async function selectModelWithGroqRouter(task, prompt, candidateModels) {
-  if (!KEYS.groq) return null;
+  // Enrich with provider-specific capability metadata when live /models endpoint is available
   try {
-    const systemPrompt = `You are the Groq LPU Neural Model Router.
-Your job is to select the absolute best model id for the incoming task.
-Output ONLY the chosen model id from the candidate list, nothing else.`;
+    let url = '';
+    let headers = {};
+    if (providerKey === 'groq') {
+      url = 'https://api.groq.com/openai/v1/models';
+      headers = { Authorization: `Bearer ${keys.groq}` };
+    } else if (providerKey === 'mistral') {
+      url = 'https://api.mistral.ai/v1/models';
+      headers = { Authorization: `Bearer ${keys.mistral}` };
+    } else if (providerKey === 'gemini') {
+      url = 'https://generativelanguage.googleapis.com/v1beta/models';
+      headers = { 'x-goog-api-key': keys.gemini };
+    }
 
-    const userPrompt = `Task Type: ${task}\nInstructions: ${prompt ? prompt.slice(0, 400) : '(empty)'}\n\nCandidate Models:\n` +
-      candidateModels.map(c => `- ${c.id}: ${c.desc}`).join('\n');
+    if (url && options.skipLiveDirectDiscovery !== true) {
+      const res = await fetchWithTimeout(url, { method: 'GET', headers }, cfg.timeouts.discoveryMs, fetchImpl);
+      if (res.ok) {
+        const json = await res.json();
+        const remoteList = Array.isArray(json?.data) ? json.data : (Array.isArray(json?.models) ? json.models : []);
+        if (remoteList.length > 0) {
+          const remoteMap = new Map();
+          for (const rm of remoteList) {
+            const rawId = rm.id || (typeof rm.name === 'string' ? rm.name.replace(/^models\//, '') : '');
+            if (rawId) remoteMap.set(rawId.toLowerCase(), rm);
+          }
 
-    // Use fast sub-second inference model on Groq LPU
-    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${KEYS.groq}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        model: 'qwen/qwen3.8-27b',
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt }
-        ],
-        max_tokens: 50,
-        temperature: 0.1
-      })
-    });
+          const enriched = [];
+          let hadDisqualified = false;
+          const seenIds = new Set();
 
-    if (res.ok) {
-      const data = await res.json();
-      const choice = data.choices?.[0]?.message?.content?.trim();
-      if (choice && candidateModels.some(c => c.id === choice)) {
-        return choice;
+          for (const base of baseEntries) {
+            const remote = remoteMap.get(base.id.toLowerCase());
+            if (!remote) {
+              if (base.id.endsWith('-latest') || providerKey === 'gemini') {
+                enriched.push(base);
+                seenIds.add(base.id.toLowerCase());
+              }
+              continue;
+            }
+            // Registry entries are already verified under free-tier budget policies; only active=false disqualifies them
+            // (e.g. Groq /models returns catalog list pricing on all accounts, including free-tier keys).
+            if (remote.active === false) {
+              hadDisqualified = true;
+              continue;
+            }
+
+            const merged = {
+              ...base,
+              context_length: Number(remote.context_window || remote.max_context_length || remote.inputTokenLimit || base.context_length || 0),
+              supportedGenerationMethods: Array.isArray(remote.supportedGenerationMethods) ? remote.supportedGenerationMethods : base.supportedGenerationMethods,
+              capabilities: remote.capabilities || base.capabilities,
+              quality_score: remote.quality_score ?? remote.intelligence_score ?? base.quality_score
+            };
+            const quality = evaluateModelQuality(merged);
+            enriched.push({
+              ...merged,
+              qualityScore: quality.qualityScore,
+              intelligenceScore: quality.qualityScore,
+              codeScore: quality.codeScore,
+              reasoningScore: quality.reasoningScore,
+              qualitySource: quality.qualitySource,
+              providerScoreField: quality.providerScoreField,
+              breakdown: quality.breakdown
+            });
+            seenIds.add(base.id.toLowerCase());
+          }
+
+          // Also include any live-discovered remote model that explicitly declares strict $0 pricing
+          for (const rm of remoteList) {
+            const rawId = rm.id || (typeof rm.name === 'string' ? rm.name.replace(/^models\//, '') : '');
+            if (!rawId || seenIds.has(rawId.toLowerCase()) || rm.active === false) continue;
+            if (!isBlacklistedPaidModel(rawId) && hasStrictZeroPricing(rm)) {
+              const candidate = {
+                ...rm,
+                id: rawId,
+                provider: providerKey,
+                context_length: Number(rm.context_window || rm.max_context_length || rm.inputTokenLimit || rm.context_length || 0)
+              };
+              const quality = evaluateModelQuality(candidate);
+              enriched.push({
+                ...candidate,
+                qualityScore: quality.qualityScore,
+                intelligenceScore: quality.qualityScore,
+                codeScore: quality.codeScore,
+                reasoningScore: quality.reasoningScore,
+                qualitySource: quality.qualitySource,
+                providerScoreField: quality.providerScoreField,
+                hasReasoning: quality.hasReasoning,
+                isCodeSpecialist: quality.isCodeSpecialist,
+                breakdown: quality.breakdown,
+                isMetaRouter: false
+              });
+              seenIds.add(rawId.toLowerCase());
+            }
+          }
+
+          if (enriched.length > 0 || hadDisqualified) {
+            return { models: enriched, warning: null };
+          }
+        }
+      } else {
+        return {
+          models: baseEntries,
+          warning: `${providerKey} capability probe returned HTTP ${res.status}; using verified-free registry metadata`
+        };
       }
     }
-  } catch (e) {
-    // Router fallback
+  } catch (err) {
+    return {
+      models: baseEntries,
+      warning: `${providerKey} capability probe warning (${sanitizeSecretText(err.message)}); using verified-free registry metadata`
+    };
   }
-  return null;
+
+  return { models: baseEntries, warning: null };
+}
+
+async function discoverAllModels(options = {}) {
+  const env = options.env || process.env;
+  const keys = options.keys || getKeys(env);
+  const cfg = getRuntimeConfig({}, options, env);
+  const targetProvider = (options.provider || '').toLowerCase();
+  const discoveryErrors = [];
+  let allModels = [];
+
+  const shouldDiscoverOpenRouter = (!targetProvider && (options.onlyConfigured ? !!keys.openrouter : true)) || targetProvider === 'openrouter';
+  const directProviders = ['groq', 'mistral', 'gemini'].filter(p => !targetProvider || targetProvider === p);
+
+  if (shouldDiscoverOpenRouter) {
+    try {
+      const orData = await getOpenRouterFreeModels(!!options.forceRefresh, options);
+      allModels.push(...orData.models);
+    } catch (err) {
+      discoveryErrors.push({ provider: 'openrouter', error: sanitizeSecretText(err.message) });
+    }
+  }
+
+  const directResults = await Promise.all(
+    directProviders.map(p => discoverDirectProviderModels(p, keys, cfg, options))
+  );
+  for (const dr of directResults) {
+    allModels.push(...dr.models);
+    if (dr.warning) {
+      discoveryErrors.push({ provider: 'direct_probe', error: dr.warning });
+    }
+  }
+
+  return { models: allModels, discoveryErrors };
 }
 
 // -------------------------------------------------------------
-// Live Subagent Usage & Metrics Endpoints
+// Selection, Filtering & Task-Aware Ranking Pipeline
 // -------------------------------------------------------------
 
-async function fetchOpenRouterMetrics() {
-  if (!KEYS.openrouter) return { provider: 'OpenRouter', configured: false, error: 'OPENROUTER_API_KEY not set', links: PROVIDER_LINKS.openrouter };
+function compareModelsBySortKey(a, b, sortKey = 'intelligence') {
+  const aScore = a.qualityScore ?? a.intelligenceScore ?? 0;
+  const bScore = b.qualityScore ?? b.intelligenceScore ?? 0;
+
+  switch ((sortKey || 'intelligence').toLowerCase()) {
+    case 'latest':
+    case 'recency':
+      return ((b.created || 0) - (a.created || 0)) || (bScore - aScore);
+    case 'code':
+    case 'coding':
+      return ((b.codeScore ?? bScore) - (a.codeScore ?? aScore)) || (bScore - aScore);
+    case 'reasoning':
+    case 'review':
+      return ((b.reasoningScore ?? bScore) - (a.reasoningScore ?? aScore)) || (bScore - aScore);
+    case 'context':
+      return ((b.context_length || 0) - (a.context_length || 0)) || (bScore - aScore);
+    case 'intelligence':
+    default:
+      return (bScore - aScore) || ((b.created || 0) - (a.created || 0));
+  }
+}
+
+function getSortedModels(models, sortKey = 'intelligence', options = {}) {
+  const minQuality = options.minQuality !== undefined ? Number(options.minQuality) : DEFAULT_QUALITY_THRESHOLD;
+  const qualified = [];
+  const belowThreshold = [];
+
+  for (const m of models) {
+    const score = m.qualityScore ?? m.intelligenceScore ?? 0;
+    if (score >= minQuality) qualified.push(m);
+    else belowThreshold.push(m);
+  }
+
+  qualified.sort((a, b) => compareModelsBySortKey(a, b, sortKey));
+  belowThreshold.sort((a, b) => compareModelsBySortKey(a, b, sortKey));
+
+  return [...qualified, ...belowThreshold];
+}
+
+function getTaskProviderPriority(task, tier, provider) {
+  const t = (task || 'ask').toLowerCase();
+  const tr = (tier || 'fast').toLowerCase();
+
+  if (t === 'code' || t === 'patch' || tr === 'code' || tr === 'precision_coding') {
+    return { mistral: 1, openrouter: 2, gemini: 3, groq: 4 }[provider] || 9;
+  }
+  if (t === 'review' || t === 'adversarial' || tr === 'reasoning' || tr === 'review') {
+    return { openrouter: 1, gemini: 2, mistral: 3, groq: 4 }[provider] || 9;
+  }
+  if (t === 'research' || t === 'explore') {
+    return { groq: 1, gemini: 2, openrouter: 3, mistral: 4 }[provider] || 9;
+  }
+  return { groq: 1, gemini: 2, openrouter: 3, mistral: 4 }[provider] || 9;
+}
+
+function getTaskEffectiveSortKey(task, tier, requestedSort) {
+  if (requestedSort && requestedSort !== 'intelligence') return requestedSort;
+  const t = (task || 'ask').toLowerCase();
+  const tr = (tier || 'fast').toLowerCase();
+  if (t === 'code' || t === 'patch' || tr === 'code' || tr === 'precision_coding') return 'code';
+  if (t === 'review' || t === 'adversarial' || tr === 'reasoning' || tr === 'review') return 'reasoning';
+  if (t === 'research' || t === 'explore') return 'context';
+  return 'intelligence';
+}
+
+function rankTaskCandidates(candidates, task = 'ask', tier = 'fast', sortKey = 'intelligence') {
+  const effectiveSort = getTaskEffectiveSortKey(task, tier, sortKey);
+  const explicitLatest = (sortKey || '').toLowerCase() === 'latest' || (sortKey || '').toLowerCase() === 'recency';
+
+  return [...candidates].sort((a, b) => {
+    // When user explicitly asks --sort latest, respect release timestamp across qualified candidates first
+    if (explicitLatest) {
+      return compareModelsBySortKey(a, b, 'latest');
+    }
+
+    const pA = getTaskProviderPriority(task, tier, a.provider);
+    const pB = getTaskProviderPriority(task, tier, b.provider);
+
+    // Within same provider, sort by task-specific score
+    if (pA === pB) {
+      return compareModelsBySortKey(a, b, effectiveSort);
+    }
+
+    // Compare providers using task priority, while letting strong code/reasoning OpenRouter models compete fairly
+    return pA - pB;
+  });
+}
+
+function buildEligibleCandidatePlan(rawModels, params = {}, keys = getKeys(), minQuality = DEFAULT_QUALITY_THRESHOLD) {
+  const task = (params.task || 'ask').toLowerCase();
+  const tier = (params.tier || 'fast').toLowerCase();
+  const sortKey = params.sort || 'intelligence';
+  const preferredProvider = (params.provider || '').toLowerCase();
+  const preferredModel = params.model || '';
+
+  // Step 2: Strict zero-cost validation (redundant safety guard)
+  const zeroCostOnly = rawModels.filter(m =>
+    m &&
+    !isBlacklistedPaidModel(m.id) &&
+    hasStrictZeroPricing(m)
+  );
+
+  // Separate meta-router (valid last option only) from concrete candidates
+  const metaRouters = zeroCostOnly.filter(m => isMetaRouterEntry(m));
+  const concreteOnly = zeroCostOnly.filter(m => !isMetaRouterEntry(m));
+
+  // Step 3: Filter by modality, relevance, capability & task compatibility
+  const compatibleConcrete = concreteOnly.filter(m => isCompatibleWithTask(m, task));
+
+  // Step 4: Deduplicate aliases (~ variants, canonical slugs, duplicates)
+  const dedupedConcrete = deduplicateModels(compatibleConcrete);
+
+  // Filter to configured providers (keys present) when preparing executable candidates
+  const configuredConcrete = dedupedConcrete.filter(m => !!keys[m.provider]);
+
+  // Apply explicit --provider filter if requested
+  const providerScoped = preferredProvider
+    ? configuredConcrete.filter(m => m.provider === preferredProvider)
+    : configuredConcrete;
+
+  // Step 5: Evaluate quality & partition by configured threshold
+  const qualified = [];
+  const belowThreshold = [];
+
+  for (const m of providerScoped) {
+    const score = m.qualityScore ?? m.intelligenceScore ?? 0;
+    if (score >= minQuality) qualified.push(m);
+    else belowThreshold.push(m);
+  }
+
+  // Step 6: Task-aware ranking on qualified models & below-threshold candidates
+  const rankedQualified = rankTaskCandidates(qualified, task, tier, sortKey);
+  const rankedBelow = [...belowThreshold].sort((a, b) => compareModelsBySortKey(a, b, getTaskEffectiveSortKey(task, tier, sortKey)));
+
+  // Meta-router (openrouter/free) is a valid LAST option if OpenRouter key exists & pricing verified $0
+  const validLastOptionMeta = (!preferredProvider || preferredProvider === 'openrouter') && keys.openrouter
+    ? metaRouters.filter(m => hasStrictZeroPricing(m))
+    : [];
+
+  // If threshold is configured <= meta-router score, meta-router can trail behind concrete qualified models;
+  // otherwise it trails behind concrete below-threshold options in approval candidates.
+  for (const meta of validLastOptionMeta) {
+    const metaScore = meta.qualityScore ?? meta.intelligenceScore ?? 0;
+    if (metaScore >= minQuality) {
+      rankedQualified.push(meta);
+    } else {
+      rankedBelow.push(meta);
+    }
+  }
+
+  return {
+    allEligibleConcrete: dedupedConcrete,
+    qualified: rankedQualified,
+    belowThreshold: rankedBelow,
+    metaRouters: validLastOptionMeta,
+    preferredModel
+  };
+}
+
+// -------------------------------------------------------------
+// Groq LPU Neural Router Engine (Bounded & Validated)
+// -------------------------------------------------------------
+
+async function selectModelWithGroqRouter(task, prompt, candidateModels, options = {}) {
+  const keys = options.keys || getKeys(options.env || process.env);
+  const fetchImpl = options.fetchImpl || fetch;
+  const cfg = getRuntimeConfig({}, options, options.env || process.env);
+
+  if (!keys.groq || !Array.isArray(candidateModels) || candidateModels.length === 0) return null;
+
+  // Never send meta-routers or unverified models to the router
+  const concreteCandidates = candidateModels.filter(c => !isMetaRouterEntry(c) && !isBlacklistedPaidModel(c.id));
+  if (concreteCandidates.length === 0) return null;
+
   try {
-    const res = await fetch('https://openrouter.ai/api/v1/auth/key', {
-      headers: { 'Authorization': `Bearer ${KEYS.openrouter}` }
+    const systemPrompt = `You are the Groq LPU Neural Model Router.
+Your job is to select the absolute best model id for the incoming task from the pre-qualified zero-cost candidate list.
+Output ONLY the chosen model id exactly as listed, nothing else.`;
+
+    const userPrompt = `Task Type: ${task}\nInstructions: ${prompt ? prompt.slice(0, 400) : '(empty)'}\n\nQualified Candidate Models:\n` +
+      concreteCandidates.map(c => `- ${c.id} (provider: ${c.provider}, quality: ${c.qualityScore ?? c.intelligenceScore ?? 0}): ${c.desc || c.description || c.name || ''}`).join('\n');
+
+    const res = await fetchWithTimeout(
+      'https://api.groq.com/openai/v1/chat/completions',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${keys.groq}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          model: 'qwen/qwen3.8-27b',
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt }
+          ],
+          max_tokens: 50,
+          temperature: 0.1
+        })
+      },
+      cfg.timeouts.routerMs,
+      fetchImpl
+    );
+
+    if (!res.ok) {
+      logDiagnostic(`⚠️ [Router Warning] Groq router returned HTTP ${res.status}; using deterministic task ranking.`);
+      return null;
+    }
+
+    const data = await res.json();
+    const rawChoice = data.choices?.[0]?.message?.content?.trim();
+    if (!rawChoice) return null;
+
+    // Strip any wrapping backticks or quotes if model formatted output
+    const choice = rawChoice.replace(/^[`"']+|[`"']+$/g, '').trim();
+
+    // Strict validation: router choice MUST belong to the pre-qualified eligible candidate set
+    const matched = concreteCandidates.find(c => c.id === choice);
+    if (!matched) {
+      logDiagnostic(`⚠️ [Router Guard] Ignored ineligible/unknown router choice '${choice}'; using deterministic task ranking.`);
+      return null;
+    }
+    return matched.id;
+  } catch (err) {
+    logDiagnostic(`⚠️ [Router Warning] Groq router failed (${sanitizeSecretText(err.message)}); using deterministic task ranking.`);
+    return null;
+  }
+}
+
+// -------------------------------------------------------------
+// Quality-Floor Approval Workflow (Single Invocation & Single Model)
+// -------------------------------------------------------------
+
+function createPromptDigest(task, prompt, systemPrompt, minQuality) {
+  return crypto
+    .createHash('sha256')
+    .update(`${task || ''}\0${systemPrompt || ''}\0${prompt || ''}\0${minQuality}`)
+    .digest('hex')
+    .slice(0, 24);
+}
+
+function formatCandidateSummary(m) {
+  return {
+    provider: m.provider,
+    model: m.id,
+    quality_score: m.qualityScore ?? m.intelligenceScore ?? 0,
+    quality_source: m.qualitySource || 'fallback',
+    is_meta_router: !!m.isMetaRouter
+  };
+}
+
+function loadPendingApprovals(filePath, nowMs) {
+  if (!fs.existsSync(filePath)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const active = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v && typeof v === 'object' && Number(v.expiresAt) > nowMs) {
+        active[k] = v;
+      }
+    }
+    return active;
+  } catch (_) {
+    return {};
+  }
+}
+
+function savePendingApprovals(filePath, store) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, JSON.stringify(store, null, 2), 'utf8');
+}
+
+function createApprovalRecord({ candidates, task, promptDigest, minQuality, nowMs, env, approvalStore }) {
+  const token = `apr_${crypto.randomBytes(12).toString('hex')}`;
+  const record = {
+    token,
+    task,
+    promptDigest,
+    threshold: minQuality,
+    scope: 'single_invocation',
+    allowedModels: candidates.map(c => ({
+      provider: c.provider,
+      model: c.id,
+      quality_score: c.qualityScore ?? c.intelligenceScore ?? 0
+    })),
+    createdAt: nowMs,
+    expiresAt: nowMs + 15 * 60 * 1000
+  };
+
+  if (approvalStore && typeof approvalStore.save === 'function') {
+    approvalStore.save(token, record);
+    return token;
+  }
+
+  const filePath = getPendingApprovalsFilePath(env);
+  const store = loadPendingApprovals(filePath, nowMs);
+  store[token] = record;
+  savePendingApprovals(filePath, store);
+  return token;
+}
+
+function consumeApprovalToken({ approvalRef, approveModel, task, promptDigest, minQuality, nowMs, env, approvalStore }) {
+  if (!approvalRef) {
+    return { valid: false, reason: 'missing_approval_ref' };
+  }
+
+  let record = null;
+  let store = null;
+  const filePath = getPendingApprovalsFilePath(env);
+
+  if (approvalStore && typeof approvalStore.consume === 'function') {
+    record = approvalStore.consume(approvalRef);
+  } else {
+    store = loadPendingApprovals(filePath, nowMs);
+    record = store[approvalRef] || null;
+    if (record) {
+      // Strictly single-invocation: delete immediately once retrieved so it can never be reused
+      delete store[approvalRef];
+      try { savePendingApprovals(filePath, store); } catch (_) {}
+    }
+  }
+
+  if (!record || Number(record.expiresAt) <= nowMs) {
+    return { valid: false, reason: 'invalid_or_expired_approval_ref' };
+  }
+
+  if (record.promptDigest !== promptDigest || record.task !== task || Number(record.threshold) !== Number(minQuality)) {
+    return { valid: false, reason: 'approval_scope_mismatch' };
+  }
+
+  if (!approveModel || typeof approveModel !== 'string') {
+    return { valid: false, reason: 'missing_approved_model' };
+  }
+
+  const colonIdx = approveModel.indexOf(':');
+  let reqProvider = '';
+  let reqModel = approveModel;
+  if (colonIdx > 0 && ['openrouter', 'groq', 'mistral', 'gemini'].includes(approveModel.slice(0, colonIdx).toLowerCase())) {
+    reqProvider = approveModel.slice(0, colonIdx).toLowerCase();
+    reqModel = approveModel.slice(colonIdx + 1);
+  }
+
+  const matched = record.allowedModels.find(m =>
+    m.model === reqModel && (!reqProvider || m.provider === reqProvider)
+  );
+
+  if (!matched) {
+    return { valid: false, reason: 'approved_model_not_authorized' };
+  }
+
+  return {
+    valid: true,
+    approvedProvider: matched.provider,
+    approvedModel: matched.model,
+    qualityScore: matched.quality_score
+  };
+}
+
+function invalidateApprovalToken(approvalRef, env, approvalStore) {
+  if (!approvalRef) return;
+  if (approvalStore && typeof approvalStore.consume === 'function') {
+    approvalStore.consume(approvalRef);
+    return;
+  }
+  const filePath = getPendingApprovalsFilePath(env);
+  if (!fs.existsSync(filePath)) return;
+  try {
+    const store = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (store && store[approvalRef]) {
+      delete store[approvalRef];
+      savePendingApprovals(filePath, store);
+    }
+  } catch (_) {}
+}
+
+async function promptInteractiveApproval(candidates, minQuality, options = {}) {
+  if (typeof options.promptApprovalFn === 'function') {
+    return await options.promptApprovalFn(candidates, minQuality);
+  }
+
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    return { status: 'unavailable' };
+  }
+
+  const top = candidates[0];
+  console.error(`\n⚠️ [Quality Gate] No verified-free model meets minimum quality threshold (${minQuality}).`);
+  console.error('Available lower-quality candidates (single-invocation approval required):');
+  candidates.slice(0, 5).forEach((c, idx) => {
+    const tag = c.isMetaRouter ? ' [meta-router last option]' : '';
+    console.error(`  ${idx + 1}. ${c.provider}:${c.id} (score: ${c.qualityScore}, source: ${c.qualitySource})${tag}`);
+  });
+
+  const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
+  return await new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      try { rl.close(); } catch (_) {}
+      resolve(val);
+    };
+
+    rl.on('close', () => finish({ status: 'unavailable' }));
+    rl.question(`Approve calling ${top.provider}:${top.id} (score ${top.qualityScore} < ${minQuality}) for this single invocation? [y/N/1-${Math.min(candidates.length, 5)}]: `, (answer) => {
+      const trimmed = String(answer || '').trim().toLowerCase();
+      if (trimmed === 'y' || trimmed === 'yes') {
+        finish({ status: 'approved', candidate: top });
+      } else if (/^\d+$/.test(trimmed)) {
+        const idx = parseInt(trimmed, 10) - 1;
+        if (idx >= 0 && idx < Math.min(candidates.length, 5)) {
+          finish({ status: 'approved', candidate: candidates[idx] });
+        } else {
+          finish({ status: 'denied' });
+        }
+      } else {
+        finish({ status: 'denied' });
+      }
     });
+  });
+}
+
+async function handleQualityFloorApproval({
+  belowThresholdCandidates,
+  task,
+  prompt,
+  systemPrompt,
+  minQuality,
+  options = {}
+}) {
+  const env = options.env || process.env;
+  const nowFn = options.now || Date.now;
+  const promptDigest = createPromptDigest(task, prompt, systemPrompt, minQuality);
+
+  if (options.denyApproval) {
+    invalidateApprovalToken(options.approvalRef, env, options.approvalStore);
+    return {
+      approved: false,
+      result: {
+        status: 'approval_denied',
+        reason: 'explicitly_denied_by_caller',
+        threshold: minQuality,
+        approval_scope: 'single_invocation',
+        exitCode: EXIT_CODES.APPROVAL_DENIED
+      }
+    };
+  }
+
+  // Handle explicit approval relay (single invocation + exact single model)
+  if (options.approvalRef || options.approveModel) {
+    const check = consumeApprovalToken({
+      approvalRef: options.approvalRef,
+      approveModel: options.approveModel,
+      task,
+      promptDigest,
+      minQuality,
+      nowMs: nowFn(),
+      env,
+      approvalStore: options.approvalStore
+    });
+
+    if (!check.valid) {
+      return {
+        approved: false,
+        result: {
+          status: 'approval_denied',
+          reason: check.reason,
+          threshold: minQuality,
+          approval_scope: 'single_invocation',
+          exitCode: EXIT_CODES.APPROVAL_DENIED
+        }
+      };
+    }
+
+    const approvedCandidate = belowThresholdCandidates.find(
+      c => c.provider === check.approvedProvider && c.id === check.approvedModel
+    );
+
+    if (!approvedCandidate) {
+      return {
+        approved: false,
+        result: {
+          status: 'approval_denied',
+          reason: 'approved_model_not_eligible',
+          threshold: minQuality,
+          approval_scope: 'single_invocation',
+          exitCode: EXIT_CODES.APPROVAL_DENIED
+        }
+      };
+    }
+
+    return {
+      approved: true,
+      candidate: approvedCandidate
+    };
+  }
+
+  if (!belowThresholdCandidates || belowThresholdCandidates.length === 0) {
+    return {
+      approved: false,
+      result: {
+        status: 'approval_unavailable',
+        reason: 'no_eligible_free_models_available',
+        threshold: minQuality,
+        proposed_model: null,
+        candidates: [],
+        approval_scope: 'single_invocation',
+        exitCode: EXIT_CODES.APPROVAL_UNAVAILABLE
+      }
+    };
+  }
+
+  const isInteractive = !options.json && !options.nonInteractive && (
+    typeof options.promptApprovalFn === 'function' ||
+    (Boolean(process.stdin.isTTY) && Boolean(process.stdout.isTTY))
+  );
+
+  if (isInteractive) {
+    const decision = await promptInteractiveApproval(belowThresholdCandidates, minQuality, options);
+    if (decision?.status === 'approved' && decision.candidate) {
+      return { approved: true, candidate: decision.candidate };
+    }
+    if (decision?.status === 'unavailable') {
+      return {
+        approved: false,
+        result: {
+          status: 'approval_unavailable',
+          reason: 'interactive_approval_unavailable',
+          threshold: minQuality,
+          proposed_model: formatCandidateSummary(belowThresholdCandidates[0]),
+          candidates: belowThresholdCandidates.slice(0, 5).map(formatCandidateSummary),
+          approval_scope: 'single_invocation',
+          exitCode: EXIT_CODES.APPROVAL_UNAVAILABLE
+        }
+      };
+    }
+    return {
+      approved: false,
+      result: {
+        status: 'approval_denied',
+        reason: 'user_rejected_below_threshold_model',
+        threshold: minQuality,
+        proposed_model: formatCandidateSummary(belowThresholdCandidates[0]),
+        candidates: belowThresholdCandidates.slice(0, 5).map(formatCandidateSummary),
+        approval_scope: 'single_invocation',
+        exitCode: EXIT_CODES.APPROVAL_DENIED
+      }
+    };
+  }
+
+  // Non-interactive / API / --json invocation: return structured approval_required immediately without blocking
+  let token;
+  try {
+    token = createApprovalRecord({
+      candidates: belowThresholdCandidates.slice(0, 5),
+      task,
+      promptDigest,
+      minQuality,
+      nowMs: nowFn(),
+      env,
+      approvalStore: options.approvalStore
+    });
+  } catch (err) {
+    return {
+      approved: false,
+      result: {
+        status: 'approval_unavailable',
+        reason: `failed_to_create_approval_reference: ${err.message}`,
+        threshold: minQuality,
+        proposed_model: formatCandidateSummary(belowThresholdCandidates[0]),
+        candidates: belowThresholdCandidates.slice(0, 5).map(formatCandidateSummary),
+        approval_scope: 'single_invocation',
+        exitCode: EXIT_CODES.APPROVAL_UNAVAILABLE
+      }
+    };
+  }
+
+  const topSummary = formatCandidateSummary(belowThresholdCandidates[0]);
+  return {
+    approved: false,
+    result: {
+      status: 'approval_required',
+      reason: 'no_model_meets_quality_threshold',
+      threshold: minQuality,
+      proposed_model: topSummary,
+      candidates: belowThresholdCandidates.slice(0, 5).map(formatCandidateSummary),
+      approval_scope: 'single_invocation',
+      approval_token_or_reference: token,
+      exitCode: EXIT_CODES.APPROVAL_REQUIRED
+    }
+  };
+}
+
+// -------------------------------------------------------------
+// Live Subagent Usage & Metrics Endpoints (with Timeouts)
+// -------------------------------------------------------------
+
+async function fetchOpenRouterMetrics(options = {}) {
+  const keys = options.keys || getKeys(options.env || process.env);
+  const fetchImpl = options.fetchImpl || fetch;
+  const cfg = getRuntimeConfig({}, options, options.env || process.env);
+  if (!keys.openrouter) return { provider: 'OpenRouter', configured: false, error: 'OPENROUTER_API_KEY not set', links: PROVIDER_LINKS.openrouter };
+
+  try {
+    const res = await fetchWithTimeout(
+      'https://openrouter.ai/api/v1/auth/key',
+      { headers: { Authorization: `Bearer ${keys.openrouter}` } },
+      cfg.timeouts.metricsMs,
+      fetchImpl
+    );
     if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
     const data = await res.json();
     const keyData = data.data || {};
 
     let creditsData = null;
     try {
-      const credRes = await fetch('https://openrouter.ai/api/v1/credits', {
-        headers: { 'Authorization': `Bearer ${KEYS.openrouter}` }
-      });
+      const credRes = await fetchWithTimeout(
+        'https://openrouter.ai/api/v1/credits',
+        { headers: { Authorization: `Bearer ${keys.openrouter}` } },
+        cfg.timeouts.metricsMs,
+        fetchImpl
+      );
       if (credRes.ok) creditsData = (await credRes.json())?.data;
-    } catch {}
+    } catch (_) {}
 
     return {
       provider: 'OpenRouter',
@@ -472,83 +2022,94 @@ async function fetchOpenRouterMetrics() {
       links: PROVIDER_LINKS.openrouter
     };
   } catch (err) {
-    return { provider: 'OpenRouter', configured: true, error: err.message, links: PROVIDER_LINKS.openrouter };
+    return { provider: 'OpenRouter', configured: true, error: sanitizeSecretText(err.message), links: PROVIDER_LINKS.openrouter };
   }
 }
 
-async function fetchGroqMetrics() {
-  if (!KEYS.groq) return { provider: 'Groq LPU', configured: false, error: 'GROQ_API_KEY not set', links: PROVIDER_LINKS.groq };
-  try {
-    const res = await fetch('https://api.groq.com/openai/v1/models', {
-      headers: { 'Authorization': `Bearer ${KEYS.groq}` }
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+async function fetchGroqMetrics(options = {}) {
+  const keys = options.keys || getKeys(options.env || process.env);
+  const fetchImpl = options.fetchImpl || fetch;
+  const cfg = getRuntimeConfig({}, options, options.env || process.env);
+  if (!keys.groq) return { provider: 'Groq LPU', configured: false, error: 'GROQ_API_KEY not set', links: PROVIDER_LINKS.groq };
 
-    const remainingReq = res.headers.get('x-ratelimit-remaining-requests');
-    const limitReq = res.headers.get('x-ratelimit-limit-requests');
-    const remainingTokens = res.headers.get('x-ratelimit-remaining-tokens');
-    const limitTokens = res.headers.get('x-ratelimit-limit-tokens');
-    const resetTokens = res.headers.get('x-ratelimit-reset-tokens');
+  try {
+    const res = await fetchWithTimeout(
+      'https://api.groq.com/openai/v1/models',
+      { headers: { Authorization: `Bearer ${keys.groq}` } },
+      cfg.timeouts.metricsMs,
+      fetchImpl
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
 
     return {
       provider: 'Groq LPU',
       configured: true,
       rateLimits: {
-        remainingRequests: remainingReq || 'N/A',
-        limitRequests: limitReq || 'N/A',
-        remainingTokens: remainingTokens || 'N/A',
-        limitTokens: limitTokens || 'N/A',
-        resetTokens: resetTokens || 'N/A'
+        remainingRequests: res.headers.get('x-ratelimit-remaining-requests') || 'N/A',
+        limitRequests: res.headers.get('x-ratelimit-limit-requests') || 'N/A',
+        remainingTokens: res.headers.get('x-ratelimit-remaining-tokens') || 'N/A',
+        limitTokens: res.headers.get('x-ratelimit-limit-tokens') || 'N/A',
+        resetTokens: res.headers.get('x-ratelimit-reset-tokens') || 'N/A'
       },
       links: PROVIDER_LINKS.groq
     };
   } catch (err) {
-    return { provider: 'Groq LPU', configured: true, error: err.message, links: PROVIDER_LINKS.groq };
+    return { provider: 'Groq LPU', configured: true, error: sanitizeSecretText(err.message), links: PROVIDER_LINKS.groq };
   }
 }
 
-async function fetchMistralMetrics() {
-  if (!KEYS.mistral) return { provider: 'Mistral AI', configured: false, error: 'MISTRAL_API_KEY not set', links: PROVIDER_LINKS.mistral };
-  try {
-    const res = await fetch('https://api.mistral.ai/v1/models', {
-      headers: { 'Authorization': `Bearer ${KEYS.mistral}` }
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+async function fetchMistralMetrics(options = {}) {
+  const keys = options.keys || getKeys(options.env || process.env);
+  const fetchImpl = options.fetchImpl || fetch;
+  const cfg = getRuntimeConfig({}, options, options.env || process.env);
+  if (!keys.mistral) return { provider: 'Mistral AI', configured: false, error: 'MISTRAL_API_KEY not set', links: PROVIDER_LINKS.mistral };
 
-    const remainingReq = res.headers.get('x-ratelimit-remaining-req-minute');
-    const limitReq = res.headers.get('x-ratelimit-limit-req-minute');
-    const remainingTokens = res.headers.get('x-ratelimit-remaining-tokens-minute');
-    const limitTokens = res.headers.get('x-ratelimit-limit-tokens-minute');
+  try {
+    const res = await fetchWithTimeout(
+      'https://api.mistral.ai/v1/models',
+      { headers: { Authorization: `Bearer ${keys.mistral}` } },
+      cfg.timeouts.metricsMs,
+      fetchImpl
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
 
     return {
       provider: 'Mistral AI',
       configured: true,
       rateLimits: {
-        remainingRequestsMinute: remainingReq || 'N/A',
-        limitRequestsMinute: limitReq || 'N/A',
-        remainingTokensMinute: remainingTokens || 'N/A',
-        limitTokensMinute: limitTokens || 'N/A'
+        remainingRequestsMinute: res.headers.get('x-ratelimit-remaining-req-minute') || 'N/A',
+        limitRequestsMinute: res.headers.get('x-ratelimit-limit-req-minute') || 'N/A',
+        remainingTokensMinute: res.headers.get('x-ratelimit-remaining-tokens-minute') || 'N/A',
+        limitTokensMinute: res.headers.get('x-ratelimit-limit-tokens-minute') || 'N/A'
       },
       links: PROVIDER_LINKS.mistral
     };
   } catch (err) {
-    return { provider: 'Mistral AI', configured: true, error: err.message, links: PROVIDER_LINKS.mistral };
+    return { provider: 'Mistral AI', configured: true, error: sanitizeSecretText(err.message), links: PROVIDER_LINKS.mistral };
   }
 }
 
-async function fetchGeminiMetrics() {
-  if (!KEYS.gemini) return { provider: 'Google Gemini', configured: false, error: 'GEMINI_API_KEY not set', links: PROVIDER_LINKS.gemini };
+async function fetchGeminiMetrics(options = {}) {
+  const keys = options.keys || getKeys(options.env || process.env);
+  const fetchImpl = options.fetchImpl || fetch;
+  const cfg = getRuntimeConfig({}, options, options.env || process.env);
+  if (!keys.gemini) return { provider: 'Google Gemini', configured: false, error: 'GEMINI_API_KEY not set', links: PROVIDER_LINKS.gemini };
+
   try {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${KEYS.gemini}`);
-    const isOk = res.ok;
+    const res = await fetchWithTimeout(
+      'https://generativelanguage.googleapis.com/v1beta/models',
+      { headers: { 'x-goog-api-key': keys.gemini } },
+      cfg.timeouts.metricsMs,
+      fetchImpl
+    );
     return {
       provider: 'Google Gemini',
       configured: true,
-      status: isOk ? 'Active (API key verified)' : `HTTP ${res.status}`,
+      status: res.ok ? 'Active (API key verified)' : `HTTP ${res.status}`,
       links: PROVIDER_LINKS.gemini
     };
   } catch (err) {
-    return { provider: 'Google Gemini', configured: true, error: err.message, links: PROVIDER_LINKS.gemini };
+    return { provider: 'Google Gemini', configured: true, error: sanitizeSecretText(err.message), links: PROVIDER_LINKS.gemini };
   }
 }
 
@@ -574,7 +2135,7 @@ function fetchNotionMetrics() {
         configured = true;
         status = 'OAuth Token Configured in Skill Vault';
       }
-    } catch {}
+    } catch (_) {}
   }
 
   if (!configured && fs.existsSync(workspaceMcpFile)) {
@@ -594,7 +2155,7 @@ function fetchNotionMetrics() {
           status = 'Bearer Token Configured in Workspace MCP';
         }
       }
-    } catch {}
+    } catch (_) {}
   }
 
   return {
@@ -606,22 +2167,22 @@ function fetchNotionMetrics() {
   };
 }
 
-async function fetchAllSubagentMetrics() {
+async function fetchAllSubagentMetrics(options = {}) {
   const [openrouter, groq, mistral, gemini] = await Promise.all([
-    fetchOpenRouterMetrics(),
-    fetchGroqMetrics(),
-    fetchMistralMetrics(),
-    fetchGeminiMetrics()
+    fetchOpenRouterMetrics(options),
+    fetchGroqMetrics(options),
+    fetchMistralMetrics(options),
+    fetchGeminiMetrics(options)
   ]);
   const notion = fetchNotionMetrics();
   return { openrouter, groq, mistral, gemini, notion };
 }
 
-async function printUsageMetrics(asJson = false) {
+async function printUsageMetrics(asJson = false, options = {}) {
   if (!asJson) {
     console.log('🔍 Querying live subagent endpoints for usage & quota metrics...\n');
   }
-  const metrics = await fetchAllSubagentMetrics();
+  const metrics = await fetchAllSubagentMetrics(options);
 
   if (asJson) {
     console.log(JSON.stringify(metrics, null, 2));
@@ -632,7 +2193,6 @@ async function printUsageMetrics(asJson = false) {
   console.log('📊 ANTIGRAVITY SUBAGENT USAGE & METRICS DASHBOARD');
   console.log('='.repeat(80));
 
-  // 1. OpenRouter
   console.log('\n1. 🌐 OpenRouter (Zero-Cost Models)');
   if (!metrics.openrouter.configured) {
     console.log(`   Status: ⚠️ Not Configured (${metrics.openrouter.error})`);
@@ -656,7 +2216,6 @@ async function printUsageMetrics(asJson = false) {
   console.log(`     • Activity:                 ${PROVIDER_LINKS.openrouter.activityUrl}`);
   console.log(`     • Credits & Billing:        ${PROVIDER_LINKS.openrouter.creditsUrl}`);
 
-  // 2. Groq LPU
   console.log('\n2. ⚡ Groq LPU (Ultra-Fast 120B & Neural Router)');
   if (!metrics.groq.configured) {
     console.log(`   Status: ⚠️ Not Configured (${metrics.groq.error})`);
@@ -675,7 +2234,6 @@ async function printUsageMetrics(asJson = false) {
   console.log(`     • Usage & Analytics:        ${PROVIDER_LINKS.groq.usageUrl}`);
   console.log(`     • Rate Limits & Quotas:     ${PROVIDER_LINKS.groq.limitsUrl}`);
 
-  // 3. Mistral AI
   console.log('\n3. 🧠 Mistral AI (Codestral Surgical Code Generator)');
   if (!metrics.mistral.configured) {
     console.log(`   Status: ⚠️ Not Configured (${metrics.mistral.error})`);
@@ -693,7 +2251,6 @@ async function printUsageMetrics(asJson = false) {
   console.log(`     • Usage Metrics:            ${PROVIDER_LINKS.mistral.usageUrl}`);
   console.log(`     • Billing & Quotas:         ${PROVIDER_LINKS.mistral.billingUrl}`);
 
-  // 4. Google Gemini
   console.log('\n4. 💎 Google Gemini (Multimodal Flash & Long-Context)');
   if (!metrics.gemini.configured) {
     console.log(`   Status: ⚠️ Not Configured (${metrics.gemini.error})`);
@@ -707,7 +2264,6 @@ async function printUsageMetrics(asJson = false) {
   console.log(`     • GCP API Metrics:          ${PROVIDER_LINKS.gemini.metricsUrl}`);
   console.log(`     • Quotas & System Limits:   ${PROVIDER_LINKS.gemini.quotasUrl}`);
 
-  // 5. Notion MCP
   console.log('\n5. 📝 Notion MCP (Researcher & Operator)');
   if (!metrics.notion.configured) {
     console.log(`   Status: ⚠️ Not Configured (${metrics.notion.error})`);
@@ -724,33 +2280,109 @@ async function printUsageMetrics(asJson = false) {
 }
 
 // -------------------------------------------------------------
-// Model Provider Implementations
+// Model Provider Callers (Verified Zero-Cost + Bounded Timeouts)
 // -------------------------------------------------------------
 
-async function callGroq(prompt, systemPrompt, model = 'openai/gpt-oss-120b', maxTokens = 1024) {
-  if (!KEYS.groq) throw new Error('GROQ_API_KEY not set');
-  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${KEYS.groq}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      model: model || 'openai/gpt-oss-120b',
-      messages: [
-        ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
-        { role: 'user', content: prompt }
-      ],
-      max_tokens: maxTokens,
-      temperature: 0.2
-    })
-  });
-  if (res.status === 429) {
-    throw new Error('Groq free-tier rate limit reached (HTTP 429). Cascading to next free provider.');
+async function isModelVerifiedFree(modelId, options = {}) {
+  if (!modelId || typeof modelId !== 'string') return false;
+  if (isBlacklistedPaidModel(modelId)) return false;
+
+  const prov = (options.provider || '').toLowerCase();
+  if (['groq', 'mistral', 'gemini'].includes(prov)) {
+    const directEntries = DIRECT_FREE_REGISTRY[prov] || [];
+    const directHit = directEntries.find(e => e.id === modelId);
+    if (directHit && hasStrictZeroPricing(directHit)) return true;
+    return false;
   }
-  const data = await res.json();
-  if (data.error) throw new Error(data.error.message || JSON.stringify(data.error));
+
+  // Check explicit catalog passed by tests/caller first
+  if (Array.isArray(options.catalogModels)) {
+    const found = options.catalogModels.find(m => m.id === modelId);
+    return !!(found && hasStrictZeroPricing(found));
+  }
+
+  try {
+    const freeData = await getOpenRouterFreeModels(false, options);
+    const found = freeData.models.find(m => m.id === modelId);
+    return !!(found && hasStrictZeroPricing(found));
+  } catch (_) {
+    return false;
+  }
+}
+
+async function parseJsonCompletionResponse(res, providerLabel, modelName) {
+  let data;
+  try {
+    data = await res.json();
+  } catch (err) {
+    throw new SubagentHttpError(`${providerLabel} returned invalid JSON response`, {
+      httpStatus: res.status,
+      category: 'invalid_response',
+      transient: true,
+      provider: providerLabel,
+      model: modelName
+    });
+  }
+  if (data && data.error) {
+    const msg = sanitizeSecretText(data.error.message || JSON.stringify(data.error));
+    const isQuota = /credit|balance|quota|payment/i.test(msg);
+    throw new SubagentHttpError(`${providerLabel} error: ${msg}`, {
+      httpStatus: res.status,
+      category: isQuota ? 'quota_or_payment' : 'provider_error',
+      transient: false,
+      provider: providerLabel,
+      model: modelName
+    });
+  }
+  return data;
+}
+
+async function callGroq(prompt, systemPrompt, model = 'openai/gpt-oss-120b', maxTokens = DEFAULT_MAX_TOKENS, options = {}) {
+  const keys = options.keys || getKeys(options.env || process.env);
+  const fetchImpl = options.fetchImpl || fetch;
+  const nowFn = options.now || Date.now;
+  const cfg = getRuntimeConfig({}, options, options.env || process.env);
+  const targetModel = model || 'openai/gpt-oss-120b';
+
+  if (!keys.groq) throw new Error('GROQ_API_KEY not set');
+  if (!(await isModelVerifiedFree(targetModel, { ...options, provider: 'groq' }))) {
+    throw new Error(`[OpenRouter Safety Guard] Blocked paid/unverified model call '${targetModel}' on Groq. Only verified zero-cost models are permitted.`);
+  }
+
+  const res = await fetchWithTimeout(
+    'https://api.groq.com/openai/v1/chat/completions',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${keys.groq}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        model: targetModel,
+        messages: [
+          ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
+          { role: 'user', content: prompt }
+        ],
+        max_tokens: maxTokens,
+        temperature: 0.2
+      })
+    },
+    cfg.timeouts.completionMs,
+    fetchImpl
+  );
+
+  if (!res.ok) throw await parseProviderHttpError(res, 'Groq LPU', targetModel, nowFn());
+  const data = await parseJsonCompletionResponse(res, 'Groq LPU', targetModel);
   const content = data.choices?.[0]?.message?.content?.trim() || '';
+  if (!content) {
+    throw new SubagentHttpError(`Groq LPU (${targetModel}) returned empty model output`, {
+      httpStatus: res.status,
+      category: 'invalid_response',
+      transient: true,
+      provider: 'Groq LPU',
+      model: targetModel
+    });
+  }
   const usage = data.usage ? {
     promptTokens: data.usage.prompt_tokens ?? null,
     completionTokens: data.usage.completion_tokens ?? null,
@@ -759,39 +2391,52 @@ async function callGroq(prompt, systemPrompt, model = 'openai/gpt-oss-120b', max
   return wrapResponse(content, usage);
 }
 
-async function callMistral(prompt, systemPrompt, model = 'codestral-latest', maxTokens = 1024) {
-  if (!KEYS.mistral) throw new Error('MISTRAL_API_KEY not set');
-  const res = await fetch('https://api.mistral.ai/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${KEYS.mistral}`,
-      'Content-Type': 'application/json'
+async function callMistral(prompt, systemPrompt, model = 'codestral-latest', maxTokens = DEFAULT_MAX_TOKENS, options = {}) {
+  const keys = options.keys || getKeys(options.env || process.env);
+  const fetchImpl = options.fetchImpl || fetch;
+  const nowFn = options.now || Date.now;
+  const cfg = getRuntimeConfig({}, options, options.env || process.env);
+  const targetModel = model || 'codestral-latest';
+
+  if (!keys.mistral) throw new Error('MISTRAL_API_KEY not set');
+  if (!(await isModelVerifiedFree(targetModel, { ...options, provider: 'mistral' }))) {
+    throw new Error(`[OpenRouter Safety Guard] Blocked paid/unverified model call '${targetModel}' on Mistral. Only verified zero-cost models are permitted.`);
+  }
+
+  const res = await fetchWithTimeout(
+    'https://api.mistral.ai/v1/chat/completions',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${keys.mistral}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        model: targetModel,
+        messages: [
+          ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
+          { role: 'user', content: prompt }
+        ],
+        max_tokens: maxTokens,
+        temperature: 0.2
+      })
     },
-    body: JSON.stringify({
-      model: model || 'codestral-latest',
-      messages: [
-        ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
-        { role: 'user', content: prompt }
-      ],
-      max_tokens: maxTokens,
-      temperature: 0.2
-    })
-  });
-  if (res.status === 429) {
-    throw new Error('Mistral free-tier rate limit reached (HTTP 429). Cascading to next free provider.');
-  }
-  if (res.status === 402 || res.status === 403) {
-    throw new Error('Mistral free usage limit reached / payment required (HTTP ' + res.status + '). Blocked to guarantee zero charges.');
-  }
-  const data = await res.json();
-  if (data.error) {
-    const errMsg = (data.error.message || JSON.stringify(data.error)).toLowerCase();
-    if (errMsg.includes('credit') || errMsg.includes('balance') || errMsg.includes('quota') || errMsg.includes('payment')) {
-      throw new Error('Mistral free quota exhausted: ' + (data.error.message || 'Payment required') + '. Cascading to zero-cost fallback.');
-    }
-    throw new Error(data.error.message || JSON.stringify(data.error));
-  }
+    cfg.timeouts.completionMs,
+    fetchImpl
+  );
+
+  if (!res.ok) throw await parseProviderHttpError(res, 'Mistral AI', targetModel, nowFn());
+  const data = await parseJsonCompletionResponse(res, 'Mistral AI', targetModel);
   const content = data.choices?.[0]?.message?.content?.trim() || '';
+  if (!content) {
+    throw new SubagentHttpError(`Mistral AI (${targetModel}) returned empty model output`, {
+      httpStatus: res.status,
+      category: 'invalid_response',
+      transient: true,
+      provider: 'Mistral AI',
+      model: targetModel
+    });
+  }
   const usage = data.usage ? {
     promptTokens: data.usage.prompt_tokens ?? null,
     completionTokens: data.usage.completion_tokens ?? null,
@@ -800,27 +2445,49 @@ async function callMistral(prompt, systemPrompt, model = 'codestral-latest', max
   return wrapResponse(content, usage);
 }
 
-async function callGemini(prompt, systemPrompt, model = 'gemini-3.8-flash', maxTokens = 1024) {
-  if (!KEYS.gemini) throw new Error('GEMINI_API_KEY not set');
-  const modelName = model.includes('/') ? model.split('/')[1] : (model || 'gemini-3.8-flash');
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': KEYS.gemini
-    },
-    body: JSON.stringify({
-      systemInstruction: systemPrompt ? { parts: [{ text: systemPrompt }] } : undefined,
-      contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: { maxOutputTokens: maxTokens, temperature: 0.2 }
-    })
-  });
-  if (res.status === 429) {
-    throw new Error('Gemini free-tier rate limit reached (HTTP 429). Cascading to next free provider.');
+async function callGemini(prompt, systemPrompt, model = 'gemini-3.8-flash', maxTokens = DEFAULT_MAX_TOKENS, options = {}) {
+  const keys = options.keys || getKeys(options.env || process.env);
+  const fetchImpl = options.fetchImpl || fetch;
+  const nowFn = options.now || Date.now;
+  const cfg = getRuntimeConfig({}, options, options.env || process.env);
+  const rawModel = model || 'gemini-3.8-flash';
+  const modelName = rawModel.includes('/') ? rawModel.split('/')[1] : rawModel;
+
+  if (!keys.gemini) throw new Error('GEMINI_API_KEY not set');
+  if (!(await isModelVerifiedFree(modelName, { ...options, provider: 'gemini' }))) {
+    throw new Error(`[OpenRouter Safety Guard] Blocked paid/unverified model call '${modelName}' on Gemini. Only verified zero-cost models are permitted.`);
   }
-  const data = await res.json();
-  if (data.error) throw new Error(data.error.message || JSON.stringify(data.error));
+
+  const res = await fetchWithTimeout(
+    `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': keys.gemini
+      },
+      body: JSON.stringify({
+        systemInstruction: systemPrompt ? { parts: [{ text: systemPrompt }] } : undefined,
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: { maxOutputTokens: maxTokens, temperature: 0.2 }
+      })
+    },
+    cfg.timeouts.completionMs,
+    fetchImpl
+  );
+
+  if (!res.ok) throw await parseProviderHttpError(res, 'Google Gemini', modelName, nowFn());
+  const data = await parseJsonCompletionResponse(res, 'Google Gemini', modelName);
   const content = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
+  if (!content) {
+    throw new SubagentHttpError(`Google Gemini (${modelName}) returned empty model output`, {
+      httpStatus: res.status,
+      category: 'invalid_response',
+      transient: true,
+      provider: 'Google Gemini',
+      model: modelName
+    });
+  }
   const usageMeta = data.usageMetadata;
   const usage = usageMeta ? {
     promptTokens: usageMeta.promptTokenCount ?? null,
@@ -830,106 +2497,57 @@ async function callGemini(prompt, systemPrompt, model = 'gemini-3.8-flash', maxT
   return wrapResponse(content, usage);
 }
 
-/*
-// [PAID TIER - REMOVED FROM ACTIVE ROTATION. Uncomment when keys are available]
-async function callXAI(prompt, systemPrompt, model = 'grok-2-latest', maxTokens = 1024) {
-  if (!KEYS.xai) throw new Error('XAI_API_KEY not set');
-  const res = await fetch('https://api.x.ai/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${KEYS.xai}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      model: model || 'grok-2-latest',
-      messages: [
-        ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
-        { role: 'user', content: prompt }
-      ],
-      max_tokens: maxTokens,
-      temperature: 0.2
-    })
-  });
-  if (res.status === 429) {
-    throw new Error('xAI Grok rate limit reached (HTTP 429). Cascading to next free provider.');
-  }
-  if (res.status === 402 || res.status === 403) {
-    throw new Error('xAI Grok trial credits exhausted or forbidden (HTTP ' + res.status + '). Blocked to guarantee zero charges.');
-  }
-  const data = await res.json();
-  if (data.error) {
-    const errMsg = (data.error.message || JSON.stringify(data.error)).toLowerCase();
-    if (errMsg.includes('credit') || errMsg.includes('balance') || errMsg.includes('quota') || errMsg.includes('payment')) {
-      throw new Error('xAI Grok credits exhausted: ' + (data.error.message || 'Payment required') + '. Cascading to zero-cost fallback.');
-    }
-    throw new Error(data.error.message || JSON.stringify(data.error));
-  }
-  return data.choices?.[0]?.message?.content?.trim() || '';
-}
-*/
-
-async function isModelVerifiedFree(modelId) {
-  if (!modelId || typeof modelId !== 'string') return false;
-  if (modelId === 'openrouter/free') return true;
-
-  // Immediate defensive blacklist against common paid frontier models
-  const lower = modelId.toLowerCase();
-  const paidKeywords = [
-    'gpt-4', 'gpt-3.5', 'o1-preview', 'o1-mini', 'o3-mini',
-    'claude-3', 'claude-2', 'claude-instant',
-    'gemini-1.5-pro', 'gemini-1.0-pro',
-    'mistral-large', 'mistral-medium',
-    'command-r-plus', 'dall-e'
-  ];
-  for (const keyword of paidKeywords) {
-    if (lower.includes(keyword) && !lower.endsWith(':free')) {
-      return false;
-    }
-  }
-
-  // Check verified free catalog (which guarantees prompt: 0 and completion: 0)
-  const freeData = await getOpenRouterFreeModels(false);
-  const found = freeData.models.find(m => m.id === modelId);
-  return !!found;
-}
-
-async function callOpenRouter(prompt, systemPrompt, model = 'openrouter/free', maxTokens = 1024) {
-  if (!KEYS.openrouter) throw new Error('OPENROUTER_API_KEY not set');
-
+async function callOpenRouter(prompt, systemPrompt, model = 'openrouter/free', maxTokens = DEFAULT_MAX_TOKENS, options = {}) {
+  const keys = options.keys || getKeys(options.env || process.env);
+  const fetchImpl = options.fetchImpl || fetch;
+  const nowFn = options.now || Date.now;
+  const cfg = getRuntimeConfig({}, options, options.env || process.env);
   const targetModel = model || 'openrouter/free';
 
-  // Hardcoded safety barrier: strictly 100% zero-cost models allowed
-  const isVerified = await isModelVerifiedFree(targetModel);
+  // Hardcoded safety barrier BEFORE key check or HTTP call: strictly verified $0 models allowed
+  const isVerified = await isModelVerifiedFree(targetModel, { ...options, provider: 'openrouter' });
   if (!isVerified) {
     throw new Error(`[OpenRouter Safety Guard] Blocked paid/unverified model call '${targetModel}'. Only verified zero-cost free models are permitted. Zero paid tokens allowed.`);
   }
 
-  const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${KEYS.openrouter}`,
-      'Content-Type': 'application/json',
-      'HTTP-Referer': 'https://github.com/aryanthepain/antigravity_setup',
-      'X-Title': 'Antigravity Free Subagent'
+  if (!keys.openrouter) throw new Error('OPENROUTER_API_KEY not set');
+
+  const res = await fetchWithTimeout(
+    'https://openrouter.ai/api/v1/chat/completions',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${keys.openrouter}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': 'https://github.com/aryanthepain/antigravity_setup',
+        'X-Title': 'Antigravity Free Subagent'
+      },
+      body: JSON.stringify({
+        model: targetModel,
+        messages: [
+          ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
+          { role: 'user', content: prompt }
+        ],
+        max_tokens: maxTokens,
+        temperature: 0.2
+      })
     },
-    body: JSON.stringify({
-      model: targetModel,
-      messages: [
-        ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
-        { role: 'user', content: prompt }
-      ],
-      max_tokens: maxTokens,
-      temperature: 0.2
-    })
-  });
+    cfg.timeouts.completionMs,
+    fetchImpl
+  );
 
-  if (res.status === 429) {
-    throw new Error(`OpenRouter rate limit on ${targetModel} (HTTP 429). Cascading to next free candidate.`);
+  if (!res.ok) throw await parseProviderHttpError(res, 'OpenRouter', targetModel, nowFn());
+  const data = await parseJsonCompletionResponse(res, 'OpenRouter', targetModel);
+  const content = data.choices?.[0]?.message?.content?.trim() || '';
+  if (!content) {
+    throw new SubagentHttpError(`OpenRouter (${targetModel}) returned empty model output`, {
+      httpStatus: res.status,
+      category: 'invalid_response',
+      transient: true,
+      provider: 'OpenRouter',
+      model: targetModel
+    });
   }
-
-  const data = await res.json();
-  if (data.error) throw new Error(data.error.message || JSON.stringify(data.error));
-  const content = data.choices?.[0]?.message?.content?.trim() || '';
   const usage = data.usage ? {
     promptTokens: data.usage.prompt_tokens ?? null,
     completionTokens: data.usage.completion_tokens ?? null,
@@ -938,363 +2556,491 @@ async function callOpenRouter(prompt, systemPrompt, model = 'openrouter/free', m
   return wrapResponse(content, usage);
 }
 
-// OmniRoute / Local gateway check
-async function callOmniRoute(prompt, systemPrompt, model, maxTokens = 1024) {
-  const res = await fetch('http://127.0.0.1:20128/v1/chat/completions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model: model || 'auto',
-      messages: [
-        ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
-        { role: 'user', content: prompt }
-      ],
-      max_tokens: maxTokens
-    })
-  });
-  const data = await res.json();
-  if (data.error) throw new Error(data.error.message || JSON.stringify(data.error));
-  const content = data.choices?.[0]?.message?.content?.trim() || '';
-  const usage = data.usage ? {
-    promptTokens: data.usage.prompt_tokens ?? null,
-    completionTokens: data.usage.completion_tokens ?? null,
-    totalTokens: data.usage.total_tokens ?? null
-  } : null;
-  return wrapResponse(content, usage);
+// OmniRoute disabled per operational decision (local gateway inactive/unsupported)
+async function callOmniRoute() {
+  throw new SubagentHttpError(
+    'OmniRoute provider is disabled (local gateway is inactive/unsupported). Use groq, mistral, gemini, or openrouter.',
+    { category: 'unsupported_provider', transient: false, fatal: true, provider: 'omniroute' }
+  );
 }
 
 // -------------------------------------------------------------
-// Router Dispatcher with Groq LPU Neural Router & Dynamic Cascades
+// Retry + Deduplicated Cascade Dispatcher
 // -------------------------------------------------------------
 
-async function dispatchToSubagent(prompt, systemPrompt, tier = 'fast', preferredModel = '', maxTokens = 1024, preferredProvider = '', options = {}) {
-  const tryCall = async (fn, name, modelName = '', providerKey = 'openrouter') => {
+function buildAttemptFromCandidate(candidate, prompt, systemPrompt, maxTokens, options) {
+  const providerKey = candidate.provider;
+  const modelName = candidate.id;
+  if (providerKey === 'openrouter') {
+    return {
+      fn: () => callOpenRouter(prompt, systemPrompt, modelName, maxTokens, options),
+      name: `OpenRouter (${modelName})`,
+      modelName,
+      providerKey,
+      qualityScore: candidate.qualityScore ?? candidate.intelligenceScore ?? 0,
+      qualitySource: candidate.qualitySource || 'fallback'
+    };
+  }
+  if (providerKey === 'mistral') {
+    return {
+      fn: () => callMistral(prompt, systemPrompt, modelName, maxTokens, options),
+      name: `Mistral (${modelName})`,
+      modelName,
+      providerKey,
+      qualityScore: candidate.qualityScore ?? candidate.intelligenceScore ?? 0,
+      qualitySource: candidate.qualitySource || 'fallback'
+    };
+  }
+  if (providerKey === 'gemini') {
+    return {
+      fn: () => callGemini(prompt, systemPrompt, modelName, maxTokens, options),
+      name: `Google Gemini (${modelName})`,
+      modelName,
+      providerKey,
+      qualityScore: candidate.qualityScore ?? candidate.intelligenceScore ?? 0,
+      qualitySource: candidate.qualitySource || 'fallback'
+    };
+  }
+  if (providerKey === 'groq') {
+    return {
+      fn: () => callGroq(prompt, systemPrompt, modelName, maxTokens, options),
+      name: `Groq LPU (${modelName})`,
+      modelName,
+      providerKey,
+      qualityScore: candidate.qualityScore ?? candidate.intelligenceScore ?? 0,
+      qualitySource: candidate.qualitySource || 'fallback'
+    };
+  }
+  return null;
+}
+
+async function executeCandidateWithRetry(attempt, retryConfig, options = {}) {
+  const sleepFn = options.sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)));
+  const randomFn = options.random || Math.random;
+  const maxRetries = Math.max(0, Number(retryConfig.maxRetries ?? DEFAULT_RETRY_CONFIG.maxRetries));
+  const retryAfterCapMs = Number(retryConfig.retryAfterCapMs ?? DEFAULT_RETRY_CONFIG.retryAfterCapMs);
+
+  let attemptCount = 0;
+  let lastError = null;
+  let lastInfo = null;
+
+  for (let retryIdx = 0; retryIdx <= maxRetries; retryIdx++) {
+    attemptCount++;
     try {
-      const res = await fn();
+      const res = await attempt.fn();
       const output = (typeof res === 'object' && res !== null && res.content !== undefined)
         ? res.content
         : (typeof res === 'string' ? res : JSON.stringify(res));
+      if (!output || !String(output).trim()) {
+        throw new SubagentHttpError(`${attempt.name} returned empty output`, {
+          category: 'invalid_response',
+          transient: true,
+          provider: attempt.providerKey,
+          model: attempt.modelName
+        });
+      }
       const usage = (typeof res === 'object' && res !== null && res.usage) ? res.usage : null;
-      const dashboardUrl = PROVIDER_LINKS[providerKey]?.usageUrl || '';
-      return { success: true, provider: name, model: modelName, output, usage, dashboardUrl, providerKey };
+      return {
+        success: true,
+        provider: attempt.name,
+        model: attempt.modelName,
+        providerKey: attempt.providerKey,
+        qualityScore: attempt.qualityScore,
+        qualitySource: attempt.qualitySource,
+        output,
+        usage,
+        dashboardUrl: PROVIDER_LINKS[attempt.providerKey]?.usageUrl || '',
+        attemptCount,
+        retried: retryIdx > 0
+      };
     } catch (err) {
-      return { success: false, provider: name, model: modelName, error: err.message, providerKey };
-    }
-  };
+      lastError = err;
+      lastInfo = classifyFailure(err);
 
-  // 1. Try OmniRoute local proxy first if active
-  if (!preferredProvider || preferredProvider.toLowerCase() === 'omniroute') {
-    try {
-      const omniResult = await callOmniRoute(prompt, systemPrompt, preferredModel, maxTokens);
-      if (omniResult) {
-        const output = typeof omniResult === 'object' && omniResult !== null && omniResult.content !== undefined ? omniResult.content : omniResult;
-        const usage = typeof omniResult === 'object' && omniResult !== null && omniResult.usage ? omniResult.usage : null;
+      if (lastInfo.fatal) {
         return {
-          provider: 'OmniRoute Gateway',
-          model: preferredModel || 'auto',
-          output,
-          usage,
-          dashboardUrl: 'http://127.0.0.1:20128',
-          providerKey: 'omniroute'
+          success: false,
+          fatal: true,
+          provider: attempt.name,
+          model: attempt.modelName,
+          providerKey: attempt.providerKey,
+          httpStatus: lastInfo.httpStatus,
+          category: lastInfo.category,
+          error: sanitizeSecretText(err.message),
+          attemptCount,
+          retried: retryIdx > 0
         };
       }
-    } catch (e) {
-      // OmniRoute not active, proceed to direct APIs
+
+      const canRetry = lastInfo.transient && retryIdx < maxRetries;
+      if (!canRetry) break;
+
+      if (lastInfo.retryAfterMs !== null && lastInfo.retryAfterMs > retryAfterCapMs) {
+        logDiagnostic(`⚠️ [Cascade] ${attempt.providerKey}:${attempt.modelName} Retry-After (${lastInfo.retryAfterMs}ms) exceeds cap (${retryAfterCapMs}ms); cascading immediately.`);
+        break;
+      }
+
+      const backoffMs = computeBackoffDelayMs(retryIdx, retryConfig, randomFn);
+      const delayMs = lastInfo.retryAfterMs !== null ? Math.max(backoffMs, lastInfo.retryAfterMs) : backoffMs;
+      logDiagnostic(`⚠️ [Retry] ${attempt.providerKey}:${attempt.modelName} failed (${lastInfo.category}${lastInfo.httpStatus ? ` HTTP ${lastInfo.httpStatus}` : ''}); retrying in ${delayMs}ms (attempt ${retryIdx + 2}/${maxRetries + 1}).`);
+      if (delayMs > 0) {
+        await sleepFn(delayMs);
+      }
     }
   }
 
-  // 1b. Upfront Paid Model Barrier: Verify zero-cost compliance if user explicitly passed a model
+  return {
+    success: false,
+    fatal: false,
+    provider: attempt.name,
+    model: attempt.modelName,
+    providerKey: attempt.providerKey,
+    httpStatus: lastInfo?.httpStatus ?? null,
+    category: lastInfo?.category || 'unknown_error',
+    error: sanitizeSecretText(lastError?.message || 'Unknown failure'),
+    attemptCount,
+    retried: attemptCount > 1
+  };
+}
+
+async function dispatchToSubagent(prompt, systemPrompt, tier = 'fast', preferredModel = '', maxTokens = DEFAULT_MAX_TOKENS, preferredProvider = '', options = {}) {
+  const env = options.env || process.env;
+  const keys = options.keys || getKeys(env);
+  const cfg = getRuntimeConfig({}, options, env);
+  const task = options.task || tier || 'ask';
+  const sortCriteria = options.sort || 'intelligence';
+  const provFilter = (preferredProvider || '').toLowerCase();
+
+  if (provFilter === 'omniroute') {
+    return await callOmniRoute();
+  }
+
+  // Upfront Zero-Cost Guard when --model is explicitly passed
   if (preferredModel) {
-    const isDirectProvider = ['groq', 'mistral', 'gemini', 'xai'].includes(preferredProvider.toLowerCase());
-    if (!isDirectProvider || preferredProvider.toLowerCase() === 'openrouter') {
-      const isKnownDirectFree = preferredModel.startsWith('openai/gpt-oss-') || preferredModel.startsWith('qwen/qwen3.8-') || preferredModel === 'codestral-latest' || preferredModel === 'gemini-3.8-flash';
-      if (!isKnownDirectFree) {
-        const isVerified = await isModelVerifiedFree(preferredModel);
-        if (!isVerified) {
-          throw new Error(`[OpenRouter Safety Guard] Blocked paid/unverified model call '${preferredModel}'. Only verified zero-cost free models are permitted. Zero paid tokens allowed.`);
+    if (isBlacklistedPaidModel(preferredModel)) {
+      throw new Error(`[OpenRouter Safety Guard] Blocked paid/unverified model call '${preferredModel}'. Only verified zero-cost free models are permitted. Zero paid tokens allowed.`);
+    }
+  }
+
+  // 1. Discover models across all active providers
+  const { models: discoveredModels, discoveryErrors } = await discoverAllModels({
+    ...options,
+    env,
+    keys,
+    provider: provFilter,
+    onlyConfigured: !preferredModel
+  });
+
+  for (const dErr of discoveryErrors) {
+    logDiagnostic(`⚠️ [Discovery Warning] ${dErr.provider}: ${dErr.error}`);
+  }
+
+  // If explicit model passed, validate it against discovered models (strict $0 + compatibility + quality gate)
+  if (preferredModel) {
+    const zeroCostMatches = discoveredModels.filter(m =>
+      m.id === preferredModel &&
+      (!provFilter || m.provider === provFilter) &&
+      hasStrictZeroPricing(m)
+    );
+
+    if (zeroCostMatches.length === 0) {
+      throw new Error(`[OpenRouter Safety Guard] Blocked paid/unverified model call '${preferredModel}'. Only verified zero-cost free models are permitted. Zero paid tokens allowed.`);
+    }
+
+    const compatibleMatches = zeroCostMatches.filter(m => isCompatibleWithTask(m, task));
+    if (compatibleMatches.length === 0) {
+      throw new Error(`Model '${preferredModel}' is incompatible with task '${task}' (unsupported modality or constrained decoding model).`);
+    }
+
+    const selected = compatibleMatches[0];
+    if (!keys[selected.provider]) {
+      throw new Error(`API key for provider '${selected.provider}' is not configured.`);
+    }
+
+    const score = selected.qualityScore ?? selected.intelligenceScore ?? 0;
+    let executableList = [];
+    if (score >= cfg.minQuality) {
+      executableList = [selected];
+    } else {
+      const approval = await handleQualityFloorApproval({
+        belowThresholdCandidates: [selected],
+        task,
+        prompt,
+        systemPrompt,
+        minQuality: cfg.minQuality,
+        options
+      });
+      if (!approval.approved) {
+        return approval.result;
+      }
+      executableList = [approval.candidate];
+    }
+
+    return await runCascade(executableList, prompt, systemPrompt, maxTokens, cfg.retry, discoveryErrors, options);
+  }
+
+  // 2-6. Run full eligibility, capability, dedup, scoring, threshold & task ranking pipeline
+  const plan = buildEligibleCandidatePlan(
+    discoveredModels,
+    { task, tier, sort: sortCriteria, provider: provFilter, model: preferredModel },
+    keys,
+    cfg.minQuality
+  );
+
+  let orderedCandidates = [...plan.qualified];
+
+  // If no candidate meets quality threshold, execute strict Quality-Floor Approval Workflow
+  if (orderedCandidates.length === 0) {
+    const approval = await handleQualityFloorApproval({
+      belowThresholdCandidates: plan.belowThreshold,
+      task,
+      prompt,
+      systemPrompt,
+      minQuality: cfg.minQuality,
+      options
+    });
+    if (!approval.approved) {
+      return approval.result;
+    }
+    orderedCandidates = [approval.candidate];
+  } else {
+    // 7. Optional Groq LPU Neural Router among ALREADY qualified & eligible concrete candidates
+    const routerMode = options.router || 'auto';
+    if ((routerMode === 'groq' || routerMode === 'auto') && !provFilter && keys.groq) {
+      const concretePool = orderedCandidates.filter(c => !c.isMetaRouter);
+      if (concretePool.length > 1) {
+        const routerPickId = await selectModelWithGroqRouter(task, prompt, concretePool.slice(0, 8), { ...options, env, keys });
+        if (routerPickId) {
+          const pickedIdx = orderedCandidates.findIndex(c => c.id === routerPickId && !c.isMetaRouter);
+          if (pickedIdx > 0) {
+            const [picked] = orderedCandidates.splice(pickedIdx, 1);
+            orderedCandidates.unshift(picked);
+          }
         }
       }
     }
   }
 
-  // 2. Query dynamic OpenRouter free models cache
-  const freeData = await getOpenRouterFreeModels(false);
-  const sortCriteria = options.sort || 'intelligence';
-  const sortedFreeModels = getSortedModels(freeData.models, sortCriteria);
+  // 8. Dispatch with bounded retries & deduplicated candidate cascading
+  return await runCascade(orderedCandidates, prompt, systemPrompt, maxTokens, cfg.retry, discoveryErrors, options);
+}
 
-  // 3. Dynamic candidate assembly
-  let candidateList = [];
-  if (KEYS.mistral) candidateList.push({ id: 'codestral-latest', provider: 'Mistral', desc: 'Surgical code intelligence & patch synthesis' });
-  if (KEYS.gemini) candidateList.push({ id: 'gemini-3.8-flash', provider: 'Google Gemini', desc: '1M-context multimodal reasoning' });
-  if (KEYS.groq) candidateList.push({ id: 'openai/gpt-oss-120b', provider: 'Groq LPU', desc: 'Ultra-fast 120B model (800 tokens/s)' });
-  // [PAID TIER - REMOVED FROM ROTATION]
-  // if (KEYS.xai) candidateList.push({ id: 'grok-2-latest', provider: 'xAI', desc: 'xAI Grok 2 frontier model' });
+async function runCascade(candidates, prompt, systemPrompt, maxTokens, retryConfig, discoveryErrors = [], options = {}) {
+  const attemptedKeys = new Set();
+  const attemptHistory = [];
 
-  // Add top OpenRouter free models
-  sortedFreeModels.slice(0, 5).forEach(m => {
-    candidateList.push({
-      id: m.id,
-      provider: 'OpenRouter',
-      desc: `${m.name} (${Math.round(m.context_length / 1000)}k ctx, Score: ${m.intelligenceScore})`
-    });
-  });
+  for (const candidate of candidates) {
+    const key = `${candidate.provider}:${candidate.id}`;
+    if (attemptedKeys.has(key)) continue;
+    attemptedKeys.add(key);
 
-  // 4. Groq LPU Neural Router Arbitration
-  let groqChosenModel = null;
-  const routerMode = options.router || 'auto';
-  if ((routerMode === 'groq' || routerMode === 'auto') && !preferredModel && !preferredProvider && KEYS.groq) {
-    groqChosenModel = await selectModelWithGroqRouter(options.task || tier, prompt, candidateList);
-  }
+    const attempt = buildAttemptFromCandidate(candidate, prompt, systemPrompt, maxTokens, options);
+    if (!attempt) continue;
 
-  // 5. Build multi-tier attempt cascade
-  let attempts = [];
-
-  // If Groq LPU router picked a specific model, prioritize it first!
-  if (groqChosenModel) {
-    const candidate = candidateList.find(c => c.id === groqChosenModel);
-    if (candidate) {
-      if (candidate.provider === 'OpenRouter' && KEYS.openrouter) {
-        attempts.push({
-          fn: () => callOpenRouter(prompt, systemPrompt, candidate.id, maxTokens),
-          name: `OpenRouter (${candidate.id})`,
-          modelName: candidate.id,
-          providerKey: 'openrouter'
-        });
-      } else if (candidate.id === 'codestral-latest' && KEYS.mistral) {
-        attempts.push({
-          fn: () => callMistral(prompt, systemPrompt, 'codestral-latest', maxTokens),
-          name: 'Mistral Codestral',
-          modelName: 'codestral-latest',
-          providerKey: 'mistral'
-        });
-      } else if (candidate.id === 'gemini-3.8-flash' && KEYS.gemini) {
-        attempts.push({
-          fn: () => callGemini(prompt, systemPrompt, 'gemini-3.8-flash', maxTokens),
-          name: 'Google Gemini Flash',
-          modelName: 'gemini-3.8-flash',
-          providerKey: 'gemini'
-        });
-      } else if (candidate.id === 'openai/gpt-oss-120b' && KEYS.groq) {
-        attempts.push({
-          fn: () => callGroq(prompt, systemPrompt, 'openai/gpt-oss-120b', maxTokens),
-          name: 'Groq LPU (GPT-OSS 120B)',
-          modelName: 'openai/gpt-oss-120b',
-          providerKey: 'groq'
-        });
-      // [PAID TIER - REMOVED FROM ROTATION]
-      // } else if (candidate.id === 'grok-2-latest' && KEYS.xai) {
-      //   attempts.push({
-      //     fn: () => callXAI(prompt, systemPrompt, 'grok-2-latest', maxTokens),
-      //     name: 'xAI Grok',
-      //     modelName: 'grok-2-latest',
-      //     providerKey: 'xai'
-      //   });
-      }
-    }
-  }
-
-  // If user requested a specific provider
-  if (preferredProvider) {
-    const prov = preferredProvider.toLowerCase();
-    if (prov === 'openrouter') {
-      const topModel = preferredModel || (sortedFreeModels[0]?.id || 'openrouter/free');
-      if (KEYS.openrouter) {
-        attempts.push({
-          fn: () => callOpenRouter(prompt, systemPrompt, topModel, maxTokens),
-          name: `OpenRouter (${topModel})`,
-          modelName: topModel,
-          providerKey: 'openrouter'
-        });
-        // Cascade to next 2 best OpenRouter free models
-        sortedFreeModels.slice(1, 3).forEach(m => {
-          attempts.push({
-            fn: () => callOpenRouter(prompt, systemPrompt, m.id, maxTokens),
-            name: `OpenRouter (${m.id})`,
-            modelName: m.id,
-            providerKey: 'openrouter'
-          });
-        });
-      }
-      if (KEYS.groq) attempts.push({
-        fn: () => callGroq(prompt, systemPrompt, 'openai/gpt-oss-120b', maxTokens),
-        name: 'Groq LPU (OpenRouter fallback)',
-        modelName: 'openai/gpt-oss-120b',
-        providerKey: 'groq'
+    const res = await executeCandidateWithRetry(attempt, retryConfig, options);
+    if (res.success) {
+      attemptHistory.push({
+        provider: res.providerKey,
+        model: res.model,
+        attemptCount: res.attemptCount,
+        retried: res.retried,
+        status: 'succeeded',
+        httpStatus: 200,
+        category: null
       });
-    } else if (prov === 'groq') {
-      if (KEYS.groq) attempts.push({
-        fn: () => callGroq(prompt, systemPrompt, preferredModel || 'openai/gpt-oss-120b', maxTokens),
-        name: 'Groq LPU',
-        modelName: preferredModel || 'openai/gpt-oss-120b',
-        providerKey: 'groq'
-      });
-      if (KEYS.mistral) attempts.push({
-        fn: () => callMistral(prompt, systemPrompt, 'codestral-latest', maxTokens),
-        name: 'Mistral Codestral (Groq fallback)',
-        modelName: 'codestral-latest',
-        providerKey: 'mistral'
-      });
-      if (KEYS.gemini) attempts.push({
-        fn: () => callGemini(prompt, systemPrompt, 'gemini-3.8-flash', maxTokens),
-        name: 'Google Gemini Flash (Groq fallback)',
-        modelName: 'gemini-3.8-flash',
-        providerKey: 'gemini'
-      });
-    } else if (prov === 'mistral') {
-      if (KEYS.mistral) attempts.push({
-        fn: () => callMistral(prompt, systemPrompt, preferredModel || 'codestral-latest', maxTokens),
-        name: 'Mistral Codestral',
-        modelName: preferredModel || 'codestral-latest',
-        providerKey: 'mistral'
-      });
-      if (KEYS.groq) attempts.push({
-        fn: () => callGroq(prompt, systemPrompt, 'openai/gpt-oss-120b', maxTokens),
-        name: 'Groq LPU (Mistral fallback)',
-        modelName: 'openai/gpt-oss-120b',
-        providerKey: 'groq'
-      });
-    } else if (prov === 'gemini') {
-      if (KEYS.gemini) attempts.push({
-        fn: () => callGemini(prompt, systemPrompt, preferredModel || 'gemini-3.8-flash', maxTokens),
-        name: 'Google Gemini Flash',
-        modelName: preferredModel || 'gemini-3.8-flash',
-        providerKey: 'gemini'
-      });
-      if (KEYS.groq) attempts.push({
-        fn: () => callGroq(prompt, systemPrompt, 'openai/gpt-oss-120b', maxTokens),
-        name: 'Groq LPU (Gemini fallback)',
-        modelName: 'openai/gpt-oss-120b',
-        providerKey: 'groq'
-      });
-    // [PAID TIER - REMOVED FROM ROTATION]
-    // } else if (prov === 'xai' || prov === 'grok') {
-    //   if (KEYS.xai) attempts.push({
-    //     fn: () => callXAI(prompt, systemPrompt, preferredModel || 'grok-2-latest', maxTokens),
-    //     name: 'xAI Grok',
-    //     modelName: preferredModel || 'grok-2-latest',
-    //     providerKey: 'xai'
-    //   });
-    //   if (KEYS.groq) attempts.push({
-    //     fn: () => callGroq(prompt, systemPrompt, 'openai/gpt-oss-120b', maxTokens),
-    //     name: 'Groq LPU (xAI fallback)',
-    //     modelName: 'openai/gpt-oss-120b',
-    //     providerKey: 'groq'
-    //   });
-    }
-  }
-
-  // Tier-based defaults (if not already handled or during cascade)
-  if (tier === 'code' || tier === 'precision_coding') {
-    // Coding hierarchy: Codestral -> Top OpenRouter Code Model -> Gemini 3.8 Flash -> Groq LPU
-    const topCodeModel = sortedFreeModels.find(m => m.codeScore > m.intelligenceScore)?.id || sortedFreeModels[0]?.id;
-    if (KEYS.mistral) attempts.push({
-      fn: () => callMistral(prompt, systemPrompt, preferredModel || 'codestral-latest', maxTokens),
-      name: 'Mistral Codestral',
-      modelName: 'codestral-latest',
-      providerKey: 'mistral'
-    });
-    if (KEYS.openrouter && topCodeModel) attempts.push({
-      fn: () => callOpenRouter(prompt, systemPrompt, topCodeModel, maxTokens),
-      name: `OpenRouter (${topCodeModel})`,
-      modelName: topCodeModel,
-      providerKey: 'openrouter'
-    });
-    if (KEYS.gemini) attempts.push({
-      fn: () => callGemini(prompt, systemPrompt, 'gemini-3.8-flash', maxTokens),
-      name: 'Google Gemini Flash',
-      modelName: 'gemini-3.8-flash',
-      providerKey: 'gemini'
-    });
-    if (KEYS.groq) attempts.push({
-      fn: () => callGroq(prompt, systemPrompt, 'openai/gpt-oss-120b', maxTokens),
-      name: 'Groq LPU (GPT-OSS 120B)',
-      modelName: 'openai/gpt-oss-120b',
-      providerKey: 'groq'
-    });
-  } else if (tier === 'reasoning' || tier === 'review') {
-    // Reasoning / Review hierarchy: Top OpenRouter Reasoning Model -> Gemini 3.8 Flash -> Mistral -> Groq LPU
-    const topReasoningModel = sortedFreeModels.find(m => m.hasReasoning)?.id || sortedFreeModels[0]?.id;
-    if (KEYS.openrouter && topReasoningModel) attempts.push({
-      fn: () => callOpenRouter(prompt, systemPrompt, topReasoningModel, maxTokens),
-      name: `OpenRouter (${topReasoningModel})`,
-      modelName: topReasoningModel,
-      providerKey: 'openrouter'
-    });
-    if (KEYS.gemini) attempts.push({
-      fn: () => callGemini(prompt, systemPrompt, 'gemini-3.8-flash', maxTokens),
-      name: 'Google Gemini Flash',
-      modelName: 'gemini-3.8-flash',
-      providerKey: 'gemini'
-    });
-    if (KEYS.mistral) attempts.push({
-      fn: () => callMistral(prompt, systemPrompt, 'codestral-latest', maxTokens),
-      name: 'Mistral Codestral',
-      modelName: 'codestral-latest',
-      providerKey: 'mistral'
-    });
-    if (KEYS.groq) attempts.push({
-      fn: () => callGroq(prompt, systemPrompt, 'openai/gpt-oss-120b', maxTokens),
-      name: 'Groq LPU (GPT-OSS 120B)',
-      modelName: 'openai/gpt-oss-120b',
-      providerKey: 'groq'
-    });
-  } else {
-    // Fast / Research default: Groq LPU (sub-second) -> Gemini 3.8 Flash -> Top OpenRouter Free -> Mistral
-    const topFree = sortedFreeModels[0]?.id;
-    if (KEYS.groq) attempts.push({
-      fn: () => callGroq(prompt, systemPrompt, preferredModel || 'openai/gpt-oss-120b', maxTokens),
-      name: 'Groq LPU (GPT-OSS 120B)',
-      modelName: preferredModel || 'openai/gpt-oss-120b',
-      providerKey: 'groq'
-    });
-    if (KEYS.gemini) attempts.push({
-      fn: () => callGemini(prompt, systemPrompt, 'gemini-3.8-flash', maxTokens),
-      name: 'Google Gemini Flash',
-      modelName: 'gemini-3.8-flash',
-      providerKey: 'gemini'
-    });
-    if (KEYS.openrouter && topFree) attempts.push({
-      fn: () => callOpenRouter(prompt, systemPrompt, topFree, maxTokens),
-      name: `OpenRouter (${topFree})`,
-      modelName: topFree,
-      providerKey: 'openrouter'
-    });
-    if (KEYS.mistral) attempts.push({
-      fn: () => callMistral(prompt, systemPrompt, 'codestral-latest', maxTokens),
-      name: 'Mistral Codestral',
-      modelName: 'codestral-latest',
-      providerKey: 'mistral'
-    });
-  }
-
-  // Execute attempts in priority order
-  for (const attempt of attempts) {
-    const res = await tryCall(attempt.fn, attempt.name, attempt.modelName, attempt.providerKey);
-    if (res.success && res.output) {
       return {
+        status: 'succeeded',
         provider: res.provider,
         model: res.model,
         output: res.output,
         usage: res.usage,
         dashboardUrl: res.dashboardUrl,
-        providerKey: res.providerKey
+        providerKey: res.providerKey,
+        qualityScore: res.qualityScore,
+        qualitySource: res.qualitySource,
+        cascaded: attemptHistory.length > 1,
+        attempts: attemptHistory
       };
+    }
+
+    attemptHistory.push({
+      provider: res.providerKey,
+      model: res.model,
+      attemptCount: res.attemptCount,
+      retried: res.retried,
+      status: 'failed',
+      httpStatus: res.httpStatus,
+      category: res.category,
+      error: res.error
+    });
+
+    if (res.fatal) {
+      throw new Error(res.error);
+    }
+
+    logDiagnostic(`⚠️ [Cascade] Exhausted ${res.providerKey}:${res.model} (${res.category}${res.httpStatus ? ` HTTP ${res.httpStatus}` : ''}); moving to next eligible candidate.`);
+  }
+
+  const summaryLines = attemptHistory.map(a =>
+    `${a.provider}:${a.model} -> ${a.category}${a.httpStatus ? ` (HTTP ${a.httpStatus})` : ''}, attempts=${a.attemptCount}, retried=${a.retried}: ${a.error}`
+  );
+  const discoveryNote = discoveryErrors.length > 0
+    ? ` | Discovery issues: ${discoveryErrors.map(d => `${d.provider}: ${d.error}`).join('; ')}`
+    : '';
+
+  const err = new Error(
+    attemptHistory.length > 0
+      ? `All ${attemptHistory.length} eligible zero-cost candidates failed: ${summaryLines.join(' ; ')}${discoveryNote}`
+      : `No eligible zero-cost model candidates available. Check GEMINI_API_KEY, GROQ_API_KEY, MISTRAL_API_KEY, or OPENROUTER_API_KEY.${discoveryNote}`
+  );
+  err.attempts = attemptHistory;
+  err.discoveryErrors = discoveryErrors;
+  throw err;
+}
+
+// -------------------------------------------------------------
+// Model Listing View
+// -------------------------------------------------------------
+
+async function printModelList(sortKey = 'intelligence', options = {}) {
+  const cfg = getRuntimeConfig({}, options);
+  const keys = options.keys || getKeys(options.env || process.env);
+  const asJson = !!options.json;
+  const includeMeta = !!options.includeMeta;
+
+  if (!asJson) {
+    console.log(`🔍 Querying verified Zero-Cost models (Sorted by: ${sortKey}, Threshold: >= ${cfg.minQuality})...\n`);
+  }
+
+  const data = await getOpenRouterFreeModels(!!options.forceRefresh, options);
+  const eligible = deduplicateModels(
+    data.models.filter(m =>
+      hasStrictZeroPricing(m) &&
+      !isBlacklistedPaidModel(m.id) &&
+      isCompatibleWithTask(m, options.task || 'ask') &&
+      (includeMeta || !isMetaRouterEntry(m))
+    )
+  );
+  const sorted = getSortedModels(eligible, sortKey, { minQuality: cfg.minQuality });
+  const qualifiedCount = sorted.filter(m => (m.qualityScore ?? 0) >= cfg.minQuality).length;
+
+  // Also include configured direct provider summary in JSON/text
+  const directSummary = [];
+  for (const [prov, entries] of Object.entries(DIRECT_FREE_REGISTRY)) {
+    if (keys[prov]) {
+      for (const e of entries) {
+        const q = evaluateModelQuality(e);
+        directSummary.push({ ...e, qualityScore: q.qualityScore, qualitySource: q.qualitySource });
+      }
     }
   }
 
-  throw new Error('All model providers failed or keys not configured. Please check GEMINI_API_KEY, GROQ_API_KEY, MISTRAL_API_KEY, or OPENROUTER_API_KEY.');
+  if (asJson) {
+    console.log(JSON.stringify({
+      updatedAt: data.updatedAt,
+      threshold: cfg.minQuality,
+      sort: sortKey,
+      count: sorted.length,
+      qualifiedCount,
+      models: sorted,
+      directProviders: directSummary
+    }, null, 2));
+    return;
+  }
+
+  console.log(`Found ${sorted.length} eligible OpenRouter $0.00 chat models (${qualifiedCount} >= ${cfg.minQuality} threshold; Updated: ${new Date(data.updatedAt).toLocaleTimeString()}):\n`);
+  console.log(
+    'Rank'.padEnd(5) +
+    'Score'.padEnd(7) +
+    'Src'.padEnd(9) +
+    'Context'.padEnd(9) +
+    'Release'.padEnd(12) +
+    'Model ID'.padEnd(46) +
+    'Status / Capabilities'
+  );
+  console.log('='.repeat(115));
+
+  sorted.forEach((m, idx) => {
+    const scoreVal = m.qualityScore ?? m.intelligenceScore ?? 0;
+    const rank = `#${idx + 1}`.padEnd(5);
+    const score = `${scoreVal}`.padEnd(7);
+    const src = `${m.qualitySource || 'fallback'}`.padEnd(9);
+    const ctx = `${Math.round((m.context_length || 0) / 1000)}k`.padEnd(9);
+    const rel = (m.created ? new Date(m.created * 1000).toISOString().split('T')[0] : 'Unknown').padEnd(12);
+    const id = m.id.padEnd(46);
+    const statusTag = scoreVal >= cfg.minQuality ? '[Qualified] ' : `[Needs Approval <${cfg.minQuality}] `;
+    const caps = statusTag + (m.hasReasoning ? '[Reasoning] ' : '') + (m.isCodeSpecialist ? '[Code] ' : '') + (m.isMetaRouter ? '[Meta-Router Last Option]' : '');
+    console.log(`${rank}${score}${src}${ctx}${rel}${id}${caps}`);
+  });
+  console.log('\n💡 Note: Only models with verified $0.00 input AND $0.00 output pricing are listed. Meta-router openrouter/free is excluded from concrete ranking and reserved as a last-resort option.');
+}
+
+// -------------------------------------------------------------
+// Task Output Formatter & Approval Exit Handler
+// -------------------------------------------------------------
+
+function emitTaskResult(result, params, headerLabel) {
+  if (result.status === 'approval_required' || result.status === 'approval_unavailable' || result.status === 'approval_denied') {
+    if (params.json || params.nonInteractive) {
+      console.log(JSON.stringify(result, null, 2));
+    } else if (result.status === 'approval_denied') {
+      console.error(`⛔ [Approval Denied] ${result.reason}. No model call was made.`);
+    } else if (result.status === 'approval_unavailable') {
+      console.error(`⛔ [Approval Unavailable] ${result.reason}. No model call was made.`);
+    } else {
+      console.error(`⚠️ [Approval Required] No eligible free model meets quality threshold (${result.threshold}).`);
+      if (result.proposed_model) {
+        console.error(`   Proposed: ${result.proposed_model.provider}:${result.proposed_model.model} (score: ${result.proposed_model.quality_score})`);
+      }
+      console.error(`   Reference: ${result.approval_token_or_reference}`);
+      console.error(`   Re-run with: --approval-ref ${result.approval_token_or_reference} --approve-model ${result.proposed_model.provider}:${result.proposed_model.model}`);
+    }
+    process.exitCode = result.exitCode || EXIT_CODES.APPROVAL_REQUIRED;
+    return false;
+  }
+
+  if (params.json) {
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    console.log(`[🤖 Worker Subagent: ${result.provider} | ${headerLabel}]`);
+    console.log(result.output);
+    if (result.usage && (result.usage.totalTokens !== null || result.usage.promptTokens !== null)) {
+      console.log(`\n📊 [Usage Metrics] Tokens: Prompt: ${result.usage.promptTokens ?? 0} | Completion: ${result.usage.completionTokens ?? 0} | Total: ${result.usage.totalTokens ?? 0}`);
+    }
+    if (result.dashboardUrl) {
+      console.log(`🔗 [Usage Dashboard] ${result.dashboardUrl}`);
+    }
+  }
+  return true;
+}
+
+function buildDispatchOptions(params, taskName) {
+  return {
+    router: params.router,
+    sort: params.sort,
+    task: taskName,
+    minQuality: params.minQuality,
+    timeoutMs: params.timeoutMs,
+    maxRetries: params.maxRetries,
+    cacheTtlMs: params.cacheTtlMs,
+    approvalRef: params.approvalRef,
+    approveModel: params.approveModel,
+    denyApproval: params.denyApproval,
+    nonInteractive: params.nonInteractive,
+    json: params.json
+  };
 }
 
 // -------------------------------------------------------------
 // Task Implementations
 // -------------------------------------------------------------
 
-// 1. RESEARCH & CODE EXPLORATION TASK
 async function handleResearch(params) {
   const query = params.query || params.prompt;
   if (!query) {
     console.error('Error: --query or --prompt is required for research task');
-    process.exit(1);
+    process.exitCode = EXIT_CODES.ERROR;
+    return;
   }
 
   let fileContents = '';
@@ -1310,33 +3056,21 @@ async function handleResearch(params) {
   const systemPrompt = `You are an ultra-concise Codebase Research Subagent.
 Your goal is to inspect the provided code files or context and extract ONLY the exact answers, data structures, signatures, and invariants requested.
 DO NOT return entire re-written files or verbose fluff.
-Keep your response dense, structured, and under 250 tokens so the Chief Orchestrator stays lean.`;
+Keep your response dense, structured, and concise (target <= 400 tokens unless the query demands more) so the Chief Orchestrator stays lean.`;
 
   const userPrompt = `Research Question: ${query}\n\nFiles Context:\n${fileContents || '(No specific files attached, answer conceptually based on query)'}\n\nDeliverables:\n1. Key Findings & Invariants\n2. Relevant Signatures / Types\n3. Potential Edge Cases or Gotchas`;
 
-  const result = await dispatchToSubagent(userPrompt, systemPrompt, 'fast', params.model, params.maxTokens, params.provider, {
-    router: params.router,
-    sort: params.sort,
-    task: 'research'
-  });
-
-  if (params.json) {
-    console.log(JSON.stringify(result, null, 2));
-  } else {
-    console.log(`[🤖 Worker Subagent: ${result.provider} | Task: Research]`);
-    console.log(result.output);
-    if (result.usage && (result.usage.totalTokens !== null || result.usage.promptTokens !== null)) {
-      console.log(`\n📊 [Usage Metrics] Tokens: Prompt: ${result.usage.promptTokens ?? 0} | Completion: ${result.usage.completionTokens ?? 0} | Total: ${result.usage.totalTokens ?? 0}`);
-    }
-    if (result.dashboardUrl) {
-      console.log(`🔗 [Usage Dashboard] ${result.dashboardUrl}`);
-    }
-  }
+  const result = await dispatchToSubagent(userPrompt, systemPrompt, 'fast', params.model, params.maxTokens, params.provider, buildDispatchOptions(params, 'research'));
+  emitTaskResult(result, params, 'Task: Research');
 }
 
-// 2. SURGICAL CODE GENERATION TASK
 async function handleCode(params) {
   const instructions = params.prompt || params.query;
+  if (!instructions) {
+    console.error('Error: --prompt or --query is required for code task');
+    process.exitCode = EXIT_CODES.ERROR;
+    return;
+  }
   const targetFile = params.file;
 
   let existingCode = '';
@@ -1354,27 +3088,10 @@ If modifying an existing file, specify the exact lines or function to replace.`;
 
   const userPrompt = `Target File: ${targetFile || 'Net new code'}\nInstructions: ${instructions}\n\nExisting Code:\n${existingCode || '(None)'}`;
 
-  const result = await dispatchToSubagent(userPrompt, systemPrompt, 'code', params.model, params.maxTokens, params.provider, {
-    router: params.router,
-    sort: params.sort,
-    task: 'code'
-  });
-
-  if (params.json) {
-    console.log(JSON.stringify(result, null, 2));
-  } else {
-    console.log(`[🤖 Worker Subagent: ${result.provider} | Task: Code Generation]`);
-    console.log(result.output);
-    if (result.usage && (result.usage.totalTokens !== null || result.usage.promptTokens !== null)) {
-      console.log(`\n📊 [Usage Metrics] Tokens: Prompt: ${result.usage.promptTokens ?? 0} | Completion: ${result.usage.completionTokens ?? 0} | Total: ${result.usage.totalTokens ?? 0}`);
-    }
-    if (result.dashboardUrl) {
-      console.log(`🔗 [Usage Dashboard] ${result.dashboardUrl}`);
-    }
-  }
+  const result = await dispatchToSubagent(userPrompt, systemPrompt, 'code', params.model, params.maxTokens, params.provider, buildDispatchOptions(params, 'code'));
+  emitTaskResult(result, params, 'Task: Code Generation');
 }
 
-// 3. INDEPENDENT ADVERSARIAL REVIEW TASK
 async function handleReview(params) {
   let diffContent = '';
 
@@ -1420,27 +3137,10 @@ Format output as a compact markdown table or bullet points:
 
   const userPrompt = `Code / Diff for Review:\n${diffContent}`;
 
-  const result = await dispatchToSubagent(userPrompt, systemPrompt, 'review', params.model, params.maxTokens, params.provider, {
-    router: params.router,
-    sort: params.sort,
-    task: 'review'
-  });
-
-  if (params.json) {
-    console.log(JSON.stringify(result, null, 2));
-  } else {
-    console.log(`[🤖 Worker Subagent: ${result.provider} | Task: Adversarial Review]`);
-    console.log(result.output);
-    if (result.usage && (result.usage.totalTokens !== null || result.usage.promptTokens !== null)) {
-      console.log(`\n📊 [Usage Metrics] Tokens: Prompt: ${result.usage.promptTokens ?? 0} | Completion: ${result.usage.completionTokens ?? 0} | Total: ${result.usage.totalTokens ?? 0}`);
-    }
-    if (result.dashboardUrl) {
-      console.log(`🔗 [Usage Dashboard] ${result.dashboardUrl}`);
-    }
-  }
+  const result = await dispatchToSubagent(userPrompt, systemPrompt, 'review', params.model, params.maxTokens, params.provider, buildDispatchOptions(params, 'review'));
+  emitTaskResult(result, params, 'Task: Adversarial Review');
 }
 
-// 4. LOG / TRACE COMPRESSION TASK
 async function handleCompress(params) {
   let logContent = '';
   if (params.file) {
@@ -1464,36 +3164,21 @@ Analyze the raw terminal/test output and output ONLY:
 1. Root Cause / Core Error Message
 2. Failing Test Case / File and Line Number
 3. Recommended 1-line Fix
-Keep output under 100 tokens.`;
+Keep output concise.`;
 
   const userPrompt = `Raw Logs:\n${logContent}`;
+  const effectiveMaxTokens = params.maxTokensExplicit ? params.maxTokens : DEFAULT_COMPRESS_MAX_TOKENS;
 
-  const result = await dispatchToSubagent(userPrompt, systemPrompt, 'fast', params.model, 300, params.provider, {
-    router: params.router,
-    sort: params.sort,
-    task: 'compress'
-  });
-
-  if (params.json) {
-    console.log(JSON.stringify(result, null, 2));
-  } else {
-    console.log(`[🤖 Worker Subagent: ${result.provider} | Task: Log Compression]`);
-    console.log(result.output);
-    if (result.usage && (result.usage.totalTokens !== null || result.usage.promptTokens !== null)) {
-      console.log(`\n📊 [Usage Metrics] Tokens: Prompt: ${result.usage.promptTokens ?? 0} | Completion: ${result.usage.completionTokens ?? 0} | Total: ${result.usage.totalTokens ?? 0}`);
-    }
-    if (result.dashboardUrl) {
-      console.log(`🔗 [Usage Dashboard] ${result.dashboardUrl}`);
-    }
-  }
+  const result = await dispatchToSubagent(userPrompt, systemPrompt, 'fast', params.model, effectiveMaxTokens, params.provider, buildDispatchOptions(params, 'compress'));
+  emitTaskResult(result, params, 'Task: Log Compression');
 }
 
-// 5. GENERAL FAST SUBAGENT ASK
 async function handleAsk(params) {
   const prompt = params.prompt || params.query;
   if (!prompt) {
     console.error('Error: --prompt or query text is required');
-    process.exit(1);
+    process.exitCode = EXIT_CODES.ERROR;
+    return;
   }
 
   const result = await dispatchToSubagent(
@@ -1503,33 +3188,16 @@ async function handleAsk(params) {
     params.model,
     params.maxTokens,
     params.provider,
-    {
-      router: params.router,
-      sort: params.sort,
-      task: 'ask'
-    }
+    buildDispatchOptions(params, 'ask')
   );
-
-  if (params.json) {
-    console.log(JSON.stringify(result, null, 2));
-  } else {
-    console.log(`[🤖 Worker Subagent: ${result.provider} | Tier: ${params.tier}]`);
-    console.log(result.output);
-    if (result.usage && (result.usage.totalTokens !== null || result.usage.promptTokens !== null)) {
-      console.log(`\n📊 [Usage Metrics] Tokens: Prompt: ${result.usage.promptTokens ?? 0} | Completion: ${result.usage.completionTokens ?? 0} | Total: ${result.usage.totalTokens ?? 0}`);
-    }
-    if (result.dashboardUrl) {
-      console.log(`🔗 [Usage Dashboard] ${result.dashboardUrl}`);
-    }
-  }
+  emitTaskResult(result, params, `Tier: ${params.tier}`);
 }
 
-// 6. NOTION WORKER SUBAGENT TASK
 async function handleNotion(params) {
   const query = params.query || params.prompt;
   const mode = (params.mode || 'read').toLowerCase();
+  const cfg = getRuntimeConfig(params);
 
-  // Resolve OAuth Token from env, skills-vault/notion/token.json, or .agents/mcp_config.json
   const vaultTokenFile = path.join(
     process.env.USERPROFILE || process.env.HOME || '.',
     '.gemini', 'config', 'skills-vault', 'notion', 'token.json'
@@ -1542,7 +3210,7 @@ async function handleNotion(params) {
     try {
       const data = JSON.parse(fs.readFileSync(vaultTokenFile, 'utf-8'));
       if (data && data.access_token) accessToken = data.access_token;
-    } catch {}
+    } catch (_) {}
   }
 
   if (!accessToken && fs.existsSync(workspaceMcpFile)) {
@@ -1558,13 +3226,14 @@ async function handleNotion(params) {
           accessToken = val;
         }
       }
-    } catch {}
+    } catch (_) {}
   }
 
   if (!accessToken) {
     console.error('❌ Notion OAuth token not found.');
     console.error('Run: pwsh -File .\\scripts\\Manage-WorkspaceSkills.ps1 -Action Add -Pack notion');
-    process.exit(1);
+    process.exitCode = EXIT_CODES.ERROR;
+    return;
   }
 
   async function callNotionMcp(toolName, toolArgs) {
@@ -1584,24 +3253,24 @@ async function handleNotion(params) {
         hostname: 'mcp.notion.com',
         path: '/mcp',
         method: 'POST',
+        timeout: cfg.timeouts.completionMs,
         headers: {
           'Content-Type': 'application/json',
-          'Accept': 'application/json, text/event-stream',
-          'Authorization': `Bearer ${accessToken}`,
+          Accept: 'application/json, text/event-stream',
+          Authorization: `Bearer ${accessToken}`,
           'Content-Length': Buffer.byteLength(payload)
         }
       }, (res) => {
         let body = '';
-        res.on('data', chunk => body += chunk);
+        res.on('data', chunk => { body += chunk; });
         res.on('end', () => {
           if (res.statusCode >= 400) {
-            return reject(new Error(`Notion MCP returned HTTP ${res.statusCode}: ${body}`));
+            return reject(new Error(`Notion MCP returned HTTP ${res.statusCode}: ${sanitizeSecretText(body)}`));
           }
           try {
             let jsonStr = body;
             if (body.includes('data: ')) {
-              const lines = body.split('\n');
-              for (const line of lines) {
+              for (const line of body.split('\n')) {
                 if (line.startsWith('data: ')) {
                   jsonStr = line.slice(6).trim();
                   break;
@@ -1613,17 +3282,20 @@ async function handleNotion(params) {
             if (content) {
               try {
                 return resolve(JSON.parse(content));
-              } catch {
+              } catch (_) {
                 return resolve(content);
               }
             }
             resolve(parsed.result || parsed);
-          } catch (e) {
+          } catch (_) {
             resolve(body);
           }
         });
       });
 
+      req.on('timeout', () => {
+        req.destroy(new Error(`Notion MCP request timed out after ${cfg.timeouts.completionMs}ms`));
+      });
       req.on('error', reject);
       req.write(payload);
       req.end();
@@ -1633,7 +3305,7 @@ async function handleNotion(params) {
   if (mode === 'write') {
     if (!params.confirm) {
       console.log('⚠️ [STRICT CONFIRMATION REQUIRED]');
-      console.log(`Action: Mutate Notion`);
+      console.log('Action: Mutate Notion');
       console.log(`Instruction: ${query || params.tool || '(No query provided)'}`);
       console.log('To execute this mutation, re-run with --confirm:');
       console.log(`  node ./scripts/subagent.js --task notion --mode write --query "${query || ''}" --confirm`);
@@ -1651,18 +3323,20 @@ async function handleNotion(params) {
           }
         } catch (e) {
           console.error(`❌ Invalid --tool-args JSON: ${e.message}`);
-          process.exit(1);
+          process.exitCode = EXIT_CODES.ERROR;
+          return;
         }
       }
       console.log(`⏳ Executing Notion MCP mutation tool: ${params.tool}...`);
       try {
         const res = await callNotionMcp(params.tool, argsObj);
-        console.log(`✅ [Notion Operator] Mutation Succeeded:`);
+        console.log('✅ [Notion Operator] Mutation Succeeded:');
         console.log(typeof res === 'object' ? JSON.stringify(res, null, 2) : res);
         return;
       } catch (err) {
-        console.error(`❌ Notion MCP mutation failed: ${err.message}`);
-        process.exit(1);
+        console.error(`❌ Notion MCP mutation failed: ${sanitizeSecretText(err.message)}`);
+        process.exitCode = EXIT_CODES.ERROR;
+        return;
       }
     }
 
@@ -1676,19 +3350,18 @@ Report exact updated properties, status, and URL for the mutation instruction.`;
       params.model,
       params.maxTokens,
       params.provider,
-      { router: params.router, sort: params.sort, task: 'notion-operator' }
+      buildDispatchOptions(params, 'notion-operator')
     );
-    console.log(`[🤖 Worker Subagent: Notion Operator]`);
-    console.log(result.output);
+    emitTaskResult(result, params, 'Task: Notion Operator');
     return;
   }
 
   if (!query) {
     console.error('Error: --query or --prompt is required for Notion search/read.');
-    process.exit(1);
+    process.exitCode = EXIT_CODES.ERROR;
+    return;
   }
 
-  // Check if query is a Notion URL or UUID / Page ID
   const isPageIdOrUrl = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i.test(query.trim()) ||
     query.includes('notion.com/') ||
     query.includes('notion.so/');
@@ -1703,25 +3376,26 @@ Report exact updated properties, status, and URL for the mutation instruction.`;
       fetchedPage = await callNotionMcp('notion-fetch', { id: pageId });
       searchResult = fetchedPage;
     } catch (err) {
-      console.error(`❌ Notion MCP fetch failed: ${err.message}`);
-      process.exit(1);
+      console.error(`❌ Notion MCP fetch failed: ${sanitizeSecretText(err.message)}`);
+      process.exitCode = EXIT_CODES.ERROR;
+      return;
     }
   } else {
     console.log(`🔍 [Notion Subagent] Querying Notion for: "${query}"...`);
     try {
       searchResult = await callNotionMcp('notion-search', { query });
-      // If top search result matches query title, also fetch page content for deep synthesis
       const results = Array.isArray(searchResult?.results) ? searchResult.results : [];
       const match = results.find(r => r.type === 'page' && r.title && r.title.toLowerCase().includes(query.trim().toLowerCase()));
       if (match && match.id) {
         console.log(`📄 [Notion Subagent] Auto-fetching matching page content for "${match.title}" (${match.id})...`);
         try {
           fetchedPage = await callNotionMcp('notion-fetch', { id: match.id });
-        } catch {}
+        } catch (_) {}
       }
     } catch (err) {
-      console.error(`❌ Notion MCP call failed: ${err.message}`);
-      process.exit(1);
+      console.error(`❌ Notion MCP call failed: ${sanitizeSecretText(err.message)}`);
+      process.exitCode = EXIT_CODES.ERROR;
+      return;
     }
   }
 
@@ -1733,7 +3407,7 @@ Analyze the raw Notion data and extract ONLY the facts, properties, structure, a
 Formatting Rules:
 1. Synthesize concise findings into bullet points or a markdown table.
 2. Include direct Notion URLs for all relevant pages/databases.
-3. Keep the total response dense, actionable, and strictly under 250 tokens.
+3. Keep the total response dense, actionable, and strictly concise.
 4. Do NOT dump raw JSON.`;
 
   const userPrompt = `Query: ${query}\n\nRaw Notion MCP Output:\n${rawJson}`;
@@ -1745,12 +3419,13 @@ Formatting Rules:
     params.model,
     params.maxTokens,
     params.provider,
-    {
-      router: params.router,
-      sort: params.sort,
-      task: 'notion-researcher'
-    }
+    buildDispatchOptions(params, 'notion-researcher')
   );
+
+  if (result.status === 'approval_required' || result.status === 'approval_unavailable' || result.status === 'approval_denied') {
+    emitTaskResult(result, params, 'Task: Notion Context Extraction');
+    return;
+  }
 
   if (params.json) {
     console.log(JSON.stringify({ query, result: result.output, raw: searchResult, usage: result.usage, dashboardUrl: PROVIDER_LINKS.notion.usageUrl }, null, 2));
@@ -1766,35 +3441,56 @@ Formatting Rules:
 
 // Main CLI dispatch
 async function main() {
-  const params = parseArgs();
+  let params;
+  try {
+    params = parseArgs();
+  } catch (err) {
+    console.error(`❌ Invalid CLI Arguments: ${err.message}`);
+    process.exitCode = EXIT_CODES.ERROR;
+    return;
+  }
 
   if (params.help) {
     printHelp();
-    process.exitCode = 0;
-    return;
-  }
-
-  if (params.usage || params.task === 'usage' || params.task === 'metrics') {
-    await printUsageMetrics(params.json);
-    process.exitCode = 0;
-    return;
-  }
-
-  if (params.refreshModels) {
-    console.log('🔄 Refreshing OpenRouter free models cache...');
-    const data = await getOpenRouterFreeModels(true);
-    console.log(`✅ Discovered and cached ${data.count} free models successfully.`);
-    process.exitCode = 0;
-    return;
-  }
-
-  if (params.listModels) {
-    await printModelList(params.sort);
-    process.exitCode = 0;
+    process.exitCode = EXIT_CODES.SUCCESS;
     return;
   }
 
   try {
+    if (params.usage || params.task === 'usage' || params.task === 'metrics') {
+      await printUsageMetrics(params.json, { timeoutMs: params.timeoutMs });
+      process.exitCode = EXIT_CODES.SUCCESS;
+      return;
+    }
+
+    if (params.refreshModels) {
+      if (!params.json) console.log('🔄 Refreshing OpenRouter free models cache...');
+      const data = await getOpenRouterFreeModels(true, {
+        cacheTtlMs: params.cacheTtlMs,
+        timeoutMs: params.timeoutMs
+      });
+      if (params.json) {
+        console.log(JSON.stringify({ status: 'refreshed', updatedAt: data.updatedAt, count: data.count }, null, 2));
+      } else {
+        console.log(`✅ Discovered and cached ${data.count} verified free models successfully.`);
+      }
+      process.exitCode = EXIT_CODES.SUCCESS;
+      return;
+    }
+
+    if (params.listModels) {
+      await printModelList(params.sort, {
+        minQuality: params.minQuality,
+        cacheTtlMs: params.cacheTtlMs,
+        timeoutMs: params.timeoutMs,
+        task: params.task,
+        json: params.json,
+        includeMeta: params.includeMeta
+      });
+      process.exitCode = EXIT_CODES.SUCCESS;
+      return;
+    }
+
     switch (params.task.toLowerCase()) {
       case 'research':
       case 'explore':
@@ -1817,7 +3513,7 @@ async function main() {
         break;
       case 'usage':
       case 'metrics':
-        await printUsageMetrics(params.json);
+        await printUsageMetrics(params.json, { timeoutMs: params.timeoutMs });
         break;
       case 'ask':
       default:
@@ -1825,24 +3521,73 @@ async function main() {
         break;
     }
   } catch (err) {
-    console.error(`❌ Subagent Execution Error: ${err.message}`);
-    process.exit(1);
+    const cleanMsg = sanitizeSecretText(err.message);
+    if (params.json) {
+      console.log(JSON.stringify({
+        status: 'error',
+        error: cleanMsg,
+        attempts: err.attempts || [],
+        discoveryErrors: err.discoveryErrors || []
+      }, null, 2));
+    }
+    console.error(`❌ Subagent Execution Error: ${cleanMsg}`);
+    process.exitCode = EXIT_CODES.ERROR;
   }
 }
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_COMPRESS_MAX_TOKENS,
+    DEFAULT_QUALITY_THRESHOLD,
+    DEFAULT_CACHE_TTL_MS,
+    DEFAULT_TIMEOUTS,
+    DEFAULT_RETRY_CONFIG,
+    EXIT_CODES,
+    DIRECT_FREE_REGISTRY,
+    PROVIDER_LINKS,
+    KEYS,
+    getKeys,
+    getCacheDir,
+    getCacheFilePath,
+    getPendingApprovalsFilePath,
+    getRuntimeConfig,
     parseArgs,
     isSafePath,
+    sanitizeSecretText,
+    parseStrictZeroNumber,
+    hasStrictZeroPricing,
+    isBlacklistedPaidModel,
+    isMetaRouterEntry,
+    isNonChatOrConstrainedModel,
+    isCompatibleWithTask,
+    extractAliasFamilyKey,
+    deduplicateModels,
+    extractModelParams,
+    extractProviderQualityScore,
+    evaluateModelQuality,
+    scoreModel,
+    parseRetryAfterMs,
+    classifyFailure,
+    computeBackoffDelayMs,
+    fetchWithTimeout,
     getOpenRouterFreeModels,
+    discoverDirectProviderModels,
+    discoverAllModels,
     getSortedModels,
+    rankTaskCandidates,
+    buildEligibleCandidatePlan,
     selectModelWithGroqRouter,
+    createPromptDigest,
+    createApprovalRecord,
+    consumeApprovalToken,
+    handleQualityFloorApproval,
     callGroq,
     callMistral,
     callGemini,
-    // callXAI, // [PAID TIER - REMOVED FROM ROTATION]
     callOpenRouter,
     callOmniRoute,
+    executeCandidateWithRetry,
     dispatchToSubagent,
     isModelVerifiedFree,
     fetchOpenRouterMetrics,
@@ -1852,8 +3597,7 @@ if (typeof module !== 'undefined' && module.exports) {
     fetchNotionMetrics,
     fetchAllSubagentMetrics,
     printUsageMetrics,
-    PROVIDER_LINKS,
-    KEYS
+    printModelList
   };
 }
 
