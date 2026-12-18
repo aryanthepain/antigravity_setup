@@ -100,31 +100,28 @@ async function main() {
   // -------------------------------------------------------------
   console.log('\n--- [Group 3: Catalog Pricing Filter Strictness] ---');
 
-  runTest('Catalog filter rejects any model with prompt pricing > 0', () => {
+  runTest('Catalog filter rejects any model with prompt/completion > 0 or missing pricing', () => {
     const mockModels = [
       { id: 'valid/free:free', pricing: { prompt: '0', completion: '0' } },
       { id: 'sneak/paid:free', pricing: { prompt: '0.000001', completion: '0' } },
       { id: 'sneak/completion:free', pricing: { prompt: '0', completion: '0.000002' } },
+      { id: 'sneak/missing-pricing:free' },
+      { id: 'sneak/missing-completion:free', pricing: { prompt: '0' } },
       { id: 'normal/paid', pricing: { prompt: '5', completion: '15' } },
       { id: 'zero/unlabeled', pricing: { prompt: '0', completion: '0' } }
     ];
 
-    const filtered = mockModels.filter(m => {
-      const promptPrice = m.pricing ? parseFloat(m.pricing.prompt || '0') : 0;
-      const completionPrice = m.pricing ? parseFloat(m.pricing.completion || '0') : 0;
-      if (promptPrice > 0 || completionPrice > 0) return false;
-      const isExplicitFree = m.id.endsWith(':free');
-      const isExplicitZeroPrice = m.pricing && promptPrice === 0 && completionPrice === 0;
-      return isExplicitFree || isExplicitZeroPrice;
-    });
+    const filtered = mockModels.filter(m => subagent.hasStrictZeroPricing(m));
 
     const ids = filtered.map(m => m.id);
     assert.ok(ids.includes('valid/free:free'), 'Should include 0-cost :free model');
     assert.ok(ids.includes('zero/unlabeled'), 'Should include 0-cost model without suffix');
     assert.strictEqual(ids.includes('sneak/paid:free'), false, 'MUST NOT include model with prompt > 0 even with :free suffix');
     assert.strictEqual(ids.includes('sneak/completion:free'), false, 'MUST NOT include model with completion > 0 even with :free suffix');
+    assert.strictEqual(ids.includes('sneak/missing-pricing:free'), false, 'MUST NOT include :free model with missing pricing');
+    assert.strictEqual(ids.includes('sneak/missing-completion:free'), false, 'MUST NOT include :free model with missing completion pricing');
     assert.strictEqual(ids.includes('normal/paid'), false, 'MUST NOT include paid model');
-    assert.strictEqual(filtered.length, 2, 'Exactly 2 models should pass zero-cost filter');
+    assert.strictEqual(filtered.length, 2, 'Exactly 2 models should pass strict zero-cost filter');
   });
 
   // -------------------------------------------------------------
