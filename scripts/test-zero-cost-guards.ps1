@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Test-Zero-Cost-Guards - Anti-Paid & Zero-Cost Model Security Audit Gate
 .DESCRIPTION
@@ -24,5 +24,19 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-Write-Host "✅ Zero-Cost Security Gate Passed (0 paid models reachable)." -ForegroundColor Green
+$unitTest = Join-Path $PSScriptRoot "..\tests\test_subagent_unit.test.js"
+$intTest = Join-Path $PSScriptRoot "..\tests\test_subagent_integration.test.js"
+$e2eTest = Join-Path $PSScriptRoot "..\tests\test_subagent_e2e.test.js"
+$suiteFiles = @($unitTest, $intTest, $e2eTest) | Where-Object { Test-Path $_ }
+
+if ($suiteFiles.Count -gt 0) {
+    Write-Host "🧪 Running Subagent Unit, Integration & E2E Tests..." -ForegroundColor Cyan
+    node --test @suiteFiles
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "❌ Subagent Reliability & Quality Test Suite Failed!" -ForegroundColor Red
+        exit 1
+    }
+}
+
+Write-Host "✅ Zero-Cost Security Gate & Subagent Test Suite Passed (0 paid models reachable)." -ForegroundColor Green
 exit 0
