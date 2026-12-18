@@ -488,4 +488,47 @@ test('parseArgs sets new default maxTokens=4096 and parses reliability/approval 
   assert.equal(custom.maxTokens, 2048);
   assert.equal(custom.maxTokensExplicit, true);
   assert.equal(custom.nonInteractive, true);
+  assert.throws(() => subagent.parseArgs(['--unknown-flag', '80']), /Unknown CLI option/);
+});
+
+test('Review hardening: parameter spoofing, Groq score order, explicit sort, secret redaction, and path guards', async () => {
+  // 1. Description text cannot inflate a 1.5B model to 70B
+  const tinySpoof = subagent.evaluateModelQuality({
+    id: 'tiny/model-1.5b:free',
+    name: 'Tiny 1.5B',
+    description: 'Outperforms 70B-parameter models in benchmarks.',
+    context_length: 128000,
+    created: 1790000000
+  });
+  assert.equal(tinySpoof.totalB, 1.5);
+  assert.ok(tinySpoof.qualityScore <= 45);
+
+  // 2. Groq 120B flagship outranks 27B router on general intelligence while 27B leads on codeScore
+  const groq120 = subagent.evaluateModelQuality(subagent.DIRECT_FREE_REGISTRY.groq[0]);
+  const groq27 = subagent.evaluateModelQuality(subagent.DIRECT_FREE_REGISTRY.groq[1]);
+  assert.ok(groq120.qualityScore > groq27.qualityScore, `Expected 120B (${groq120.qualityScore}) > 27B (${groq27.qualityScore})`);
+  assert.ok(groq27.codeScore > groq120.codeScore, `Expected 27B codeScore (${groq27.codeScore}) > 120B (${groq120.codeScore})`);
+
+  // 3. Explicit --sort context ranks 1M model ahead of 131k across providers
+  const rankedByCtx = subagent.rankTaskCandidates([
+    { id: 'openai/gpt-oss-120b', provider: 'groq', qualityScore: 126, context_length: 131072 },
+    { id: 'gemini-3.8-flash', provider: 'gemini', qualityScore: 136, context_length: 1048576 }
+  ], 'ask', 'fast', 'context');
+  assert.equal(rankedByCtx[0].id, 'gemini-3.8-flash');
+
+  // 4. Secret redaction covers Notion, fine-grained GitHub, and Kaggle tokens
+  const redacted = subagent.sanitizeSecretText('ntn_abc1234567890 github_pat_12345678901234567890 KGAT_abcdef1234567890');
+  assert.ok(!redacted.includes('ntn_abc1234567890'));
+  assert.ok(!redacted.includes('github_pat_12345678901234567890'));
+  assert.ok(!redacted.includes('KGAT_abcdef1234567890'));
+
+  // 5. Direct-provider verification honors catalogModels strict-$0 entries and never exempts :free on direct providers
+  assert.equal(subagent.isBlacklistedPaidModel('openai/gpt-4o:free', 'groq'), true);
+  assert.equal(await subagent.isModelVerifiedFree('groq/live-free', {
+    provider: 'groq',
+    catalogModels: [{ id: 'groq/live-free', provider: 'groq', pricing: { prompt: 0, completion: 0 } }]
+  }), true);
+
+  // 6. Path guard blocks traversal outside cwd
+  assert.equal(subagent.isSafePath('../outside.json'), false);
 });

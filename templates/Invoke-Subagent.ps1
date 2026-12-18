@@ -126,46 +126,56 @@ if (-not (Test-Path $subagentJs)) {
   exit 1
 }
 
-if ($Help) {
-  & node $subagentJs --help
+if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+  Write-Error "Node.js ('node') is required on PATH."
+  exit 1
+}
+
+function Invoke-NodeSubagent([string[]]$NodeArgs) {
+  $global:LASTEXITCODE = 0
+  & node $subagentJs @NodeArgs
+  if ($null -eq $LASTEXITCODE) { exit 1 }
   exit $LASTEXITCODE
 }
 
-if ($RefreshModels) {
+if ($Help) {
+  Invoke-NodeSubagent @("--help")
+}
+
+if ($RefreshModels -and -not $ListModels) {
   $argList = @("--refresh-models")
   if ($PSBoundParameters.ContainsKey('TimeoutMs')) { $argList += @("--timeout", "$TimeoutMs") }
   if ($PSBoundParameters.ContainsKey('CacheTtlSeconds')) { $argList += @("--cache-ttl", "$CacheTtlSeconds") }
   if ($Json) { $argList += @("--json") }
-  & node $subagentJs @argList
-  exit $LASTEXITCODE
+  Invoke-NodeSubagent $argList
 }
 
 if ($ListModels) {
   $argList = @("--list-models", "--sort", $Sort)
+  if ($RefreshModels) { $argList += @("--refresh-models") }
   if ($PSBoundParameters.ContainsKey('Task')) { $argList += @("--task", $Task) }
+  if ($PSBoundParameters.ContainsKey('Provider') -and $Provider) { $argList += @("--provider", $Provider) }
   if ($PSBoundParameters.ContainsKey('MinQuality')) { $argList += @("--min-quality", "$MinQuality") }
   if ($PSBoundParameters.ContainsKey('TimeoutMs')) { $argList += @("--timeout", "$TimeoutMs") }
   if ($PSBoundParameters.ContainsKey('CacheTtlSeconds')) { $argList += @("--cache-ttl", "$CacheTtlSeconds") }
   if ($IncludeMeta) { $argList += @("--include-meta") }
   if ($Json) { $argList += @("--json") }
-  & node $subagentJs @argList
-  exit $LASTEXITCODE
+  Invoke-NodeSubagent $argList
 }
 
 if ($Usage) {
   $argList = @("--usage")
   if ($PSBoundParameters.ContainsKey('TimeoutMs')) { $argList += @("--timeout", "$TimeoutMs") }
   if ($Json) { $argList += @("--json") }
-  & node $subagentJs @argList
-  exit $LASTEXITCODE
+  Invoke-NodeSubagent $argList
 }
 
 $argList = @("--task", $Task)
 
-if ($PSBoundParameters.ContainsKey('Query')) { $argList += @("--query", $Query) }
-if ($PSBoundParameters.ContainsKey('Prompt')) { $argList += @("--prompt", $Prompt) }
-if ($PSBoundParameters.ContainsKey('Files')) { $argList += @("--files", $Files) }
-if ($PSBoundParameters.ContainsKey('File')) { $argList += @("--file", $File) }
+if ($PSBoundParameters.ContainsKey('Query') -and $Query) { $argList += @("--query", $Query) }
+if ($PSBoundParameters.ContainsKey('Prompt') -and $Prompt) { $argList += @("--prompt", $Prompt) }
+if ($PSBoundParameters.ContainsKey('Files') -and $Files) { $argList += @("--files", $Files) }
+if ($PSBoundParameters.ContainsKey('File') -and $File) { $argList += @("--file", $File) }
 if ($Diff) { $argList += @("--diff") }
 if ($PSBoundParameters.ContainsKey('Tier') -or $Tier) { $argList += @("--tier", $Tier) }
 if ($PSBoundParameters.ContainsKey('Model') -and $Model) { $argList += @("--model", $Model) }
@@ -188,5 +198,4 @@ if ($PSBoundParameters.ContainsKey('Tool') -and $Tool) { $argList += @("--tool",
 if ($PSBoundParameters.ContainsKey('ToolArgs') -and $ToolArgs) { $argList += @("--tool-args", $ToolArgs) }
 if ($Json) { $argList += @("--json") }
 
-& node $subagentJs @argList
-exit $LASTEXITCODE
+Invoke-NodeSubagent $argList

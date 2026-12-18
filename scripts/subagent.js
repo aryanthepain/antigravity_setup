@@ -212,21 +212,39 @@ function sanitizeSecretText(text) {
   return String(text)
     .replace(/Bearer\s+[A-Za-z0-9._\-:/+=]+/gi, 'Bearer [REDACTED]')
     .replace(/([?&](?:key|api_key|token|access_token)=)[^&\s]+/gi, '$1[REDACTED]')
-    .replace(/(sk-[A-Za-z0-9_\-]{10,}|AIza[0-9A-Za-z\-_]{20,}|ghp_[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,})/g, '[REDACTED]');
+    .replace(/(sk-[A-Za-z0-9_\-]{10,}|AIza[0-9A-Za-z\-_]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gsk_[A-Za-z0-9]{20,}|ntn_[A-Za-z0-9_\-]{10,}|secret_[A-Za-z0-9_\-]{10,}|KGAT_[A-Za-z0-9_\-]{10,})/g, '[REDACTED]');
 }
 
 function logDiagnostic(message) {
   console.error(sanitizeSecretText(message));
 }
 
-// Path Traversal Security Guard: restricts file access strictly within current working directory
+// Path Traversal Security Guard: restricts file access strictly within current working directory (including symlinks)
 function isSafePath(filePath) {
   if (!filePath || typeof filePath !== 'string') return false;
   if (filePath.indexOf('\0') !== -1) return false;
   const cwd = path.resolve(process.cwd());
   const resolved = path.resolve(cwd, filePath);
   const relative = path.relative(cwd, resolved);
-  return !relative.startsWith('..') && !path.isAbsolute(relative);
+  if (relative.startsWith('..') || path.isAbsolute(relative)) return false;
+
+  try {
+    const realCwd = fs.realpathSync(cwd);
+    if (fs.existsSync(resolved)) {
+      const realTarget = fs.realpathSync(resolved);
+      const realRel = path.relative(realCwd, realTarget);
+      return !realRel.startsWith('..') && !path.isAbsolute(realRel);
+    }
+    const parentDir = path.dirname(resolved);
+    if (fs.existsSync(parentDir)) {
+      const realParent = fs.realpathSync(parentDir);
+      const realParentRel = path.relative(realCwd, realParent);
+      return !realParentRel.startsWith('..') && !path.isAbsolute(realParentRel);
+    }
+  } catch (_) {
+    return false;
+  }
+  return true;
 }
 
 function readSafeFile(filePath) {
@@ -400,7 +418,8 @@ function parseArgs(argv = process.argv.slice(2)) {
     else if (arg === '--list-models' || arg === '-l') params.listModels = true;
     else if (arg === '--refresh-models') params.refreshModels = true;
     else if (arg === '--usage' || arg === '-u' || arg === '--metrics') params.usage = true;
-    else if (!arg.startsWith('-') && !params.prompt) params.prompt = arg;
+    else if (arg.startsWith('-')) throw new Error(`Unknown CLI option: ${arg}`);
+    else if (!params.prompt) params.prompt = arg;
   }
 
   return params;
@@ -518,11 +537,12 @@ function hasStrictZeroPricing(model) {
   return true;
 }
 
-function isBlacklistedPaidModel(modelId) {
+function isBlacklistedPaidModel(modelId, provider = '') {
   if (!modelId || typeof modelId !== 'string') return true;
   const lower = modelId.toLowerCase();
+  const isDirectProvider = ['groq', 'mistral', 'gemini'].includes((provider || '').toLowerCase());
   for (const keyword of PAID_BLACKLIST_KEYWORDS) {
-    if (lower.includes(keyword) && !lower.endsWith(':free')) {
+    if (lower.includes(keyword) && (isDirectProvider || !lower.endsWith(':free'))) {
       return true;
     }
   }
@@ -727,21 +747,28 @@ function extractModelParams(m) {
     return { totalB, activeB };
   }
 
-  // Pattern 3: Explicit total/dense descriptors in description
-  const explicitTotal = combined.match(/(\d+(?:\.\d+)?)\s*b(?:[-_\s]+(?:total|dense|parameter|parameters))/i);
-  if (explicitTotal) {
-    totalB = parseFloat(explicitTotal[1]);
+  // Pattern 3: Explicit total/dense descriptors in ID/name first, then description fallback
+  const idAndName = `${m.id || ''} ${m.name || ''}`;
+  const explicitTotalId = idAndName.match(/(\d+(?:\.\d+)?)\s*b(?:[-_\s]+(?:total|dense|parameter|parameters))/i);
+  if (explicitTotalId) {
+    totalB = parseFloat(explicitTotalId[1]);
     return { totalB, activeB };
   }
 
   // Pattern 4: Standalone model parameter token in ID/name (not prefixed by 'a' active MoE like a3b)
-  const idAndName = `${m.id || ''} ${m.name || ''}`;
   const standaloneMatches = [...idAndName.matchAll(/(?:^|[-_/\s:])(\d+(?:\.\d+)?)\s*b(?=$|[-_/\s:])/gi)];
   if (standaloneMatches.length > 0) {
     const nums = standaloneMatches.map(match => parseFloat(match[1])).filter(n => Number.isFinite(n) && n > 0);
     if (nums.length > 0) {
       totalB = Math.max(...nums);
+      return { totalB, activeB };
     }
+  }
+
+  // Pattern 5: Explicit total/dense descriptors in description only if ID/name had no parameter scale
+  const explicitTotalDesc = (m.description || '').match(/(\d+(?:\.\d+)?)\s*b(?:[-_\s]+(?:total|dense|parameter|parameters))/i);
+  if (explicitTotalDesc) {
+    totalB = parseFloat(explicitTotalDesc[1]);
   }
 
   return { totalB, activeB };
@@ -833,8 +860,9 @@ function evaluateModelQuality(m) {
   }
 
   // Bounded capability & evidence bonuses so recency/context/reasoning labels alone cannot inflate weak models >= 90
+  // Curated registry models already price their general base tier; code specialist boost applies via taskCodeScore (+30).
   const reasoningBonus = hasReasoningFlag ? 15 : (hasReasoningText ? 10 : 0);
-  const codeBonus = isCodeSpecialist ? 10 : 0;
+  const codeBonus = (typeof m.curatedBaseScore === 'number') ? 0 : (isCodeSpecialist ? 10 : 0);
   const contextBonus = contextLen >= 1000000 ? 15 : (contextLen >= 256000 ? 10 : (contextLen >= 128000 ? 6 : 0));
   const recencyBonus = is2026Release ? 10 : 0;
 
@@ -1277,7 +1305,7 @@ async function discoverDirectProviderModels(providerKey, keys, cfg, options = {}
               context_length: Number(remote.context_window || remote.max_context_length || remote.inputTokenLimit || base.context_length || 0),
               supportedGenerationMethods: Array.isArray(remote.supportedGenerationMethods) ? remote.supportedGenerationMethods : base.supportedGenerationMethods,
               capabilities: remote.capabilities || base.capabilities,
-              quality_score: remote.quality_score ?? remote.intelligence_score ?? base.quality_score
+              quality_score: remote.quality_score ?? remote.provider_quality_score ?? remote.intelligence_score ?? remote.benchmark_score ?? base.quality_score
             };
             const quality = evaluateModelQuality(merged);
             enriched.push({
@@ -1447,23 +1475,25 @@ function getTaskEffectiveSortKey(task, tier, requestedSort) {
 
 function rankTaskCandidates(candidates, task = 'ask', tier = 'fast', sortKey = 'intelligence') {
   const effectiveSort = getTaskEffectiveSortKey(task, tier, sortKey);
-  const explicitLatest = (sortKey || '').toLowerCase() === 'latest' || (sortKey || '').toLowerCase() === 'recency';
+  const normalizedSort = (sortKey || 'intelligence').toLowerCase();
+  const hasExplicitSort = normalizedSort !== 'intelligence';
 
   return [...candidates].sort((a, b) => {
-    // When user explicitly asks --sort latest, respect release timestamp across qualified candidates first
-    if (explicitLatest) {
-      return compareModelsBySortKey(a, b, 'latest');
-    }
-
     const pA = getTaskProviderPriority(task, tier, a.provider);
     const pB = getTaskProviderPriority(task, tier, b.provider);
+
+    // When user explicitly asks --sort latest|context|code|reasoning, sort across providers by that metric first
+    if (hasExplicitSort) {
+      const cmp = compareModelsBySortKey(a, b, effectiveSort);
+      if (cmp !== 0) return cmp;
+      return pA - pB;
+    }
 
     // Within same provider, sort by task-specific score
     if (pA === pB) {
       return compareModelsBySortKey(a, b, effectiveSort);
     }
 
-    // Compare providers using task priority, while letting strong code/reasoning OpenRouter models compete fairly
     return pA - pB;
   });
 }
@@ -1549,6 +1579,7 @@ async function selectModelWithGroqRouter(task, prompt, candidateModels, options 
   const cfg = getRuntimeConfig({}, options, options.env || process.env);
 
   if (!keys.groq || !Array.isArray(candidateModels) || candidateModels.length === 0) return null;
+  if (!(await isModelVerifiedFree('qwen/qwen3.8-27b', { ...options, provider: 'groq' }))) return null;
 
   // Never send meta-routers or unverified models to the router
   const concreteCandidates = candidateModels.filter(c => !isMetaRouterEntry(c) && !isBlacklistedPaidModel(c.id));
@@ -2285,13 +2316,21 @@ async function printUsageMetrics(asJson = false, options = {}) {
 
 async function isModelVerifiedFree(modelId, options = {}) {
   if (!modelId || typeof modelId !== 'string') return false;
-  if (isBlacklistedPaidModel(modelId)) return false;
-
   const prov = (options.provider || '').toLowerCase();
+  if (isBlacklistedPaidModel(modelId, prov)) return false;
+
   if (['groq', 'mistral', 'gemini'].includes(prov)) {
     const directEntries = DIRECT_FREE_REGISTRY[prov] || [];
     const directHit = directEntries.find(e => e.id === modelId);
     if (directHit && hasStrictZeroPricing(directHit)) return true;
+    if (Array.isArray(options.catalogModels)) {
+      const catalogHit = options.catalogModels.find(m =>
+        m.id === modelId &&
+        (!m.provider || m.provider === prov) &&
+        hasStrictZeroPricing(m)
+      );
+      if (catalogHit) return true;
+    }
     return false;
   }
 
@@ -2325,11 +2364,13 @@ async function parseJsonCompletionResponse(res, providerLabel, modelName) {
   }
   if (data && data.error) {
     const msg = sanitizeSecretText(data.error.message || JSON.stringify(data.error));
+    const errCode = Number(data.error.code);
     const isQuota = /credit|balance|quota|payment/i.test(msg);
+    const isTransient = !isQuota && (errCode === 429 || errCode === 408 || (errCode >= 500 && errCode < 600));
     throw new SubagentHttpError(`${providerLabel} error: ${msg}`, {
-      httpStatus: res.status,
-      category: isQuota ? 'quota_or_payment' : 'provider_error',
-      transient: false,
+      httpStatus: Number.isFinite(errCode) && errCode >= 400 ? errCode : res.status,
+      category: isQuota ? 'quota_or_payment' : (errCode === 429 ? 'rate_limit' : 'provider_error'),
+      transient: isTransient,
       provider: providerLabel,
       model: modelName
     });
@@ -2747,7 +2788,9 @@ async function dispatchToSubagent(prompt, systemPrompt, tier = 'fast', preferred
       throw new Error(`[OpenRouter Safety Guard] Blocked paid/unverified model call '${preferredModel}'. Only verified zero-cost free models are permitted. Zero paid tokens allowed.`);
     }
 
-    const compatibleMatches = zeroCostMatches.filter(m => isCompatibleWithTask(m, task));
+    const compatibleMatches = zeroCostMatches
+      .filter(m => isCompatibleWithTask(m, task))
+      .sort((a, b) => (keys[a.provider] ? 0 : 1) - (keys[b.provider] ? 0 : 1));
     if (compatibleMatches.length === 0) {
       throw new Error(`Model '${preferredModel}' is incompatible with task '${task}' (unsupported modality or constrained decoding model).`);
     }
@@ -2806,7 +2849,8 @@ async function dispatchToSubagent(prompt, systemPrompt, tier = 'fast', preferred
   } else {
     // 7. Optional Groq LPU Neural Router among ALREADY qualified & eligible concrete candidates
     const routerMode = options.router || 'auto';
-    if ((routerMode === 'groq' || routerMode === 'auto') && !provFilter && keys.groq) {
+    const groqRouterAvailable = discoveredModels.some(m => m.provider === 'groq' && m.id === 'qwen/qwen3.8-27b');
+    if ((routerMode === 'groq' || routerMode === 'auto') && !provFilter && keys.groq && groqRouterAvailable) {
       const concretePool = orderedCandidates.filter(c => !c.isMetaRouter);
       if (concretePool.length > 1) {
         const routerPickId = await selectModelWithGroqRouter(task, prompt, concretePool.slice(0, 8), { ...options, env, keys });
@@ -2834,7 +2878,8 @@ async function runCascade(candidates, prompt, systemPrompt, maxTokens, retryConf
     if (attemptedKeys.has(key)) continue;
     attemptedKeys.add(key);
 
-    const attempt = buildAttemptFromCandidate(candidate, prompt, systemPrompt, maxTokens, options);
+    const attemptOptions = { ...options, catalogModels: options.catalogModels || [candidate] };
+    const attempt = buildAttemptFromCandidate(candidate, prompt, systemPrompt, maxTokens, attemptOptions);
     if (!attempt) continue;
 
     const res = await executeCandidateWithRetry(attempt, retryConfig, options);
@@ -2993,7 +3038,9 @@ function emitTaskResult(result, params, headerLabel) {
         console.error(`   Proposed: ${result.proposed_model.provider}:${result.proposed_model.model} (score: ${result.proposed_model.quality_score})`);
       }
       console.error(`   Reference: ${result.approval_token_or_reference}`);
-      console.error(`   Re-run with: --approval-ref ${result.approval_token_or_reference} --approve-model ${result.proposed_model.provider}:${result.proposed_model.model}`);
+      if (result.proposed_model) {
+        console.error(`   Re-run with: --approval-ref ${result.approval_token_or_reference} --approve-model ${result.proposed_model.provider}:${result.proposed_model.model}`);
+      }
     }
     process.exitCode = result.exitCode || EXIT_CODES.APPROVAL_REQUIRED;
     return false;
@@ -3097,15 +3144,16 @@ async function handleReview(params) {
 
   if (params.diff) {
     try {
-      diffContent = execSync('git diff HEAD', { encoding: 'utf-8' });
+      const diffOpts = { encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024 };
+      diffContent = execSync('git diff HEAD', diffOpts);
       if (!diffContent.trim()) {
-        diffContent = execSync('git diff --staged', { encoding: 'utf-8' });
+        diffContent = execSync('git diff --staged', diffOpts);
       }
       if (!diffContent.trim()) {
-        try { diffContent = execSync('git diff main...HEAD', { encoding: 'utf-8' }); } catch (_) {}
+        try { diffContent = execSync('git diff main...HEAD', diffOpts); } catch (_) {}
       }
       if (!diffContent.trim()) {
-        try { diffContent = execSync('git diff origin/main...HEAD', { encoding: 'utf-8' }); } catch (_) {}
+        try { diffContent = execSync('git diff origin/main...HEAD', diffOpts); } catch (_) {}
       }
     } catch (e) {
       diffContent = '(Unable to get git diff, reviewing target file)';
@@ -3316,10 +3364,17 @@ async function handleNotion(params) {
       let argsObj = {};
       if (params.toolArgs) {
         try {
-          if (fs.existsSync(params.toolArgs)) {
-            argsObj = JSON.parse(fs.readFileSync(params.toolArgs, 'utf-8'));
+          const trimmedArgs = String(params.toolArgs).trim();
+          if (trimmedArgs.startsWith('{') || trimmedArgs.startsWith('[')) {
+            argsObj = JSON.parse(trimmedArgs);
           } else {
-            argsObj = JSON.parse(params.toolArgs);
+            const safeArgsContent = readSafeFile(params.toolArgs);
+            if (safeArgsContent === null) {
+              console.error('❌ --tool-args file not found or blocked outside workspace.');
+              process.exitCode = EXIT_CODES.ERROR;
+              return;
+            }
+            argsObj = JSON.parse(safeArgsContent);
           }
         } catch (e) {
           console.error(`❌ Invalid --tool-args JSON: ${e.message}`);
@@ -3463,7 +3518,7 @@ async function main() {
       return;
     }
 
-    if (params.refreshModels) {
+    if (params.refreshModels && !params.listModels) {
       if (!params.json) console.log('🔄 Refreshing OpenRouter free models cache...');
       const data = await getOpenRouterFreeModels(true, {
         cacheTtlMs: params.cacheTtlMs,
@@ -3485,7 +3540,8 @@ async function main() {
         timeoutMs: params.timeoutMs,
         task: params.task,
         json: params.json,
-        includeMeta: params.includeMeta
+        includeMeta: params.includeMeta,
+        forceRefresh: !!params.refreshModels
       });
       process.exitCode = EXIT_CODES.SUCCESS;
       return;
